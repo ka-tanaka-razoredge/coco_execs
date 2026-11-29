@@ -187,5 +187,6 @@ MIRANDA_TOOL_HANDLERS = {
     "get_tweets": lambda args: get_tweets(
         page=args.get("page", 1),
         limit=args.get("limit", 100),
+        keyword=args.get("keyword"),
     ),
 }

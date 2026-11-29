@@ -21,6 +21,7 @@ from tools.miranda.agent import (
     MirandaAgent,
 )
 from tools.powershell import run_powershell
+from tools.daz.agent import DAZ_KNOWLEDGE_DIR, DAZ_TOOL_HANDLERS, DAZ_TOOL_LIST
 from tools.web_search import search_web
 from tools.pc import call_pc
 from tools.wiki_it import WikiIt
@@ -97,7 +98,12 @@ def _search_terms(query: str) -> set[str]:
 def load_local_knowledge() -> list[dict]:
     documents = []
     for path in sorted(
-        {*KNOWLEDGE_DIR.rglob("*.yaml"), *KNOWLEDGE_DIR.rglob("*.yml")}
+        {
+            path
+            for directory in (KNOWLEDGE_DIR, DAZ_KNOWLEDGE_DIR)
+            for pattern in ("*.yaml", "*.yml")
+            for path in directory.rglob(pattern)
+        }
     ):
         try:
             with path.open(encoding="utf-8") as knowledge_file:
@@ -112,6 +118,68 @@ def load_local_knowledge() -> list[dict]:
                     "content": content,
                 }
             )
+    return documents
+
+
+def save_learning(category: str, key: str, content: str, tags: list[str] | None = None) -> str:
+    """Save learned information to a YAML file."""
+    learning_dir = KNOWLEDGE_DIR / "learned"
+    learning_dir.mkdir(parents=True, exist_ok=True)
+    
+    learning_file = learning_dir / f"{category}.yaml"
+    
+    learned_data = {}
+    if learning_file.exists():
+        try:
+            with learning_file.open(encoding="utf-8") as f:
+                loaded = yaml.safe_load(f)
+                if isinstance(loaded, dict):
+                    learned_data = loaded
+        except yaml.YAMLError:
+            learned_data = {}
+    
+    if key not in learned_data:
+        learned_data[key] = {}
+    
+    learned_data[key]["content"] = content
+    learned_data[key]["learned_at"] = str(Path(__file__).resolve().stat().st_mtime)
+    if tags:
+        learned_data[key]["tags"] = tags
+    
+    with learning_file.open("w", encoding="utf-8") as f:
+        yaml.dump(learned_data, f, default_flow_style=False, allow_unicode=True)
+    
+    return str(learning_file)
+
+
+def load_learned_knowledge() -> list[dict]:
+    """Load all learned information from the learned directory."""
+    documents = []
+    learning_dir = KNOWLEDGE_DIR / "learned"
+    
+    if not learning_dir.exists():
+        return documents
+    
+    for path in sorted(learning_dir.glob("*.yaml")):
+        try:
+            with path.open(encoding="utf-8") as knowledge_file:
+                content = yaml.safe_load(knowledge_file)
+        except yaml.YAMLError as error:
+            logger.warning("Invalid YAML in learned knowledge file: %s", path)
+            continue
+        
+        if content is not None and isinstance(content, dict):
+            for key, value in content.items():
+                documents.append(
+                    {
+                        "_source": f"learned/{path.name}",
+                        "category": path.stem,
+                        "key": key,
+                        "content": value.get("content") if isinstance(value, dict) else value,
+                        "tags": value.get("tags") if isinstance(value, dict) else None,
+                    }
+                )
+    
     return documents
 
 
@@ -393,7 +461,11 @@ def _retry_llm_with_compacted_payload(messages: list[dict], tools=None):
 
 
 def rag_messages(user_input: str, knowledge: list[dict]) -> list[dict]:
-    context = json.dumps(compact_knowledge_for_prompt(knowledge), ensure_ascii=False)
+    # Include learned information in knowledge context
+    learned_docs = load_learned_knowledge()
+    all_knowledge = knowledge + learned_docs
+    
+    context = json.dumps(compact_knowledge_for_prompt(all_knowledge), ensure_ascii=False)
     return [
         {
             "role": "system",
@@ -458,6 +530,7 @@ LLM_TOOL_LIST = [
           }
       }
   },
+  *DAZ_TOOL_LIST,
   {
       "type": "function",
       "function": {
@@ -469,6 +542,23 @@ LLM_TOOL_LIST = [
                   "command": {"type": "string"}
               },
               "required": ["command"]
+          }
+      }
+  },
+  {
+      "type": "function",
+      "function": {
+          "name": "query_razor_edge",
+          "description": "Execute a read-only SQL query against razor_edge via https://razor-edge.net/gold/razor_edge/query. The query argument must be SQL and must start with SELECT or WITH. Never pass natural language.",
+          "parameters": {
+              "type": "object",
+              "properties": {
+                  "query": {
+                      "type": "string",
+                      "description": "Read-only SQL only. Must start with SELECT or WITH. Example: SELECT * FROM tags LIMIT 10"
+                  }
+              },
+              "required": ["query"]
           }
       }
   },
@@ -586,6 +676,7 @@ TOOL_HANDLERS = {
     "web_search": lambda args: search_web(args["query"]),
 }
 
+TOOL_HANDLERS.update(DAZ_TOOL_HANDLERS)
 TOOL_HANDLERS.update(MIRANDA_TOOL_HANDLERS)
 
 
@@ -607,6 +698,13 @@ def execute_tool(tool_name: str, args: dict):
 
 class AskRequest(BaseModel):
     query: str
+
+
+class LearnRequest(BaseModel):
+    category: str
+    key: str
+    content: str
+    tags: list[str] | None = None
 
 
 def extract_urls(text: str) -> list[str]:
@@ -1121,3 +1219,26 @@ def ask(req: AskRequest):
         "tool_result": result,
         "answer": final_answer
     }
+
+
+@app.post("/learn")
+def learn(req: LearnRequest):
+    """Save learned information for future context."""
+    try:
+        file_path = save_learning(
+            category=req.category,
+            key=req.key,
+            content=req.content,
+            tags=req.tags
+        )
+        return {
+            "status": "success",
+            "message": f"Learned '{req.key}' in category '{req.category}'",
+            "file_path": file_path
+        }
+    except Exception as error:
+        logger.exception("Failed to save learning: %s", error)
+        return {
+            "status": "error",
+            "message": f"Failed to save learning: {str(error)}"
+        }

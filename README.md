@@ -1,5 +1,20 @@
 ## tools
 
+### DAZ Studio
+
+DAZ のツール定義・実行処理は `tools/daz/agent.py` にあります。
+DAZ の知識は `tools/daz/knowledge/` 内の YAML として管理し、Coco の知識検索で参照します。
+Windows の DAZ Studio 上で DazScript Server を `127.0.0.1:18812` に起動し、
+認証トークンを Windows ユーザープロファイルの
+`.daz3d\dazscriptserver_token.txt` に置きます。Coco は WSL から Windows
+PowerShell を呼び出して接続します。トークンはツール側で読み取り、LLM に渡しません。
+
+チャットから「DAZ Studio のシーンのノード数を教えて」などと依頼できます。
+`get_daz_scene_info` はノード数、`get_daz_scene_nodes` はノードのラベル一覧を取得します。
+`execute_daz_script` は任意の DazScript を実行でき、シーンやファイルを変更できます。
+確認画面はないため、信頼できるユーザーだけに Coco を公開してください。
+タイムアウト後もスクリプトが実行される可能性があるため、再実行前にシーンを確認してください。
+
 ### query_pc
 
 192.168.10.8:1564で提供されているsitryを介してDatabase pcへaccessする．

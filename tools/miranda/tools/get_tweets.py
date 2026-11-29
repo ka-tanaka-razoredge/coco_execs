@@ -1,3 +1,4 @@
+import json
 import os
 
 import requests
@@ -12,7 +13,8 @@ TWEETS_TOOL_SPEC = {
         "description": (
             "Log in to https://razor-edge.net:3110/auth/login using configured credentials "
             "to obtain a fresh token, then fetch tweets for answering questions about their "
-            "contents. Defaults to page 1 with up to 100 tweets."
+            "contents. Defaults to page 1 with up to 100 tweets. To find tweets containing a "
+            "word, pass it as keyword so only matching tweets are returned."
         ),
         "parameters": {
             "type": "object",
@@ -28,6 +30,13 @@ TWEETS_TOOL_SPEC = {
                     "minimum": 1,
                     "default": 100,
                     "description": "Positive integer. Numeric strings are also accepted.",
+                },
+                "keyword": {
+                    "type": "string",
+                    "description": (
+                        "Case-insensitive text to search for within the fetched page. "
+                        "Only tweets containing it are returned."
+                    ),
                 },
             },
         },
@@ -92,7 +101,22 @@ def _get_tweets_token() -> str:
     return f"Bearer {token}"
 
 
-def get_tweets(page: int | str = 1, limit: int | str = 100):
+def _filter_by_keyword(payload, keyword: str):
+    needle = keyword.casefold()
+
+    def matches(tweet) -> bool:
+        return needle in json.dumps(tweet, ensure_ascii=False, default=str).casefold()
+
+    if isinstance(payload, list):
+        return [tweet for tweet in payload if matches(tweet)]
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if isinstance(value, list):
+                return {**payload, key: [tweet for tweet in value if matches(tweet)]}
+    return payload
+
+
+def get_tweets(page: int | str = 1, limit: int | str = 100, keyword: str | None = None):
     page = _positive_integer(page, "page")
     limit = _positive_integer(limit, "limit")
     token = _get_tweets_token()
@@ -104,4 +128,8 @@ def get_tweets(page: int | str = 1, limit: int | str = 100):
         timeout=30,
     )
     response.raise_for_status()
-    return response.json()
+    payload = response.json()
+
+    if isinstance(keyword, str) and keyword.strip():
+        return _filter_by_keyword(payload, keyword.strip())
+    return payload
