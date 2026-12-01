@@ -9,3 +9,6 @@ generated/
 .DS_Store
 Thumbs.db
 README.md:Zone.Identifier
+
+# MediaPipe pose model (download: see README)
+tools/daz/models/

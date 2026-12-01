@@ -544,7 +544,9 @@ class WikiToolReactTests(unittest.TestCase):
 
     def test_rag_messages_compacts_large_knowledge_payloads(self) -> None:
         huge_text = "x" * (coco.RAG_PROMPT_VALUE_LIMIT + 200)
-        messages = coco.rag_messages("example", [{"title": "doc", "content": huge_text}])
+        # Keep the size check independent of how long .coco/COCO.md grows.
+        with patch.object(coco, "load_coco_instructions", return_value=""):
+            messages = coco.rag_messages("example", [{"title": "doc", "content": huge_text}])
 
         self.assertLessEqual(len(messages[0]["content"]), coco.RAG_PROMPT_CHAR_LIMIT + 2000)
         self.assertIn("…", messages[0]["content"])

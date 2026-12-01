@@ -1,0 +1,109 @@
+// Fit a figure's limbs and head to target directions (Genesis 8 / 8.1 / 3 bone names).
+// Targets are unit vectors in the body frame: [left, up, forward], where
+//   left    = from the right shoulder/hip to the left shoulder/hip,
+//   up      = from the hips to the shoulders (made perpendicular to left),
+//   forward = left x up (the way the chest faces).
+// Coco (tools/daz/pose_fit.py) builds the targets from a photo (MediaPipe) or a text
+// description and replaces the CFG line below. Each segment's bones are reset to 0
+// and then rotated by coordinate descent until the segment points along its target.
+(function(){
+  var CFG = {"figure": null, "targets": {"upper_arm_l": [0.3, -0.9, 0.3]}}; // COCO_CONFIG
+  var SEGMENTS = [
+    {name: "upper_arm_l", bones: ["lShldrBend"], from: "lShldrBend", to: "lForearmBend"},
+    {name: "forearm_l", bones: ["lForearmBend", "lShldrTwist"], from: "lForearmBend", to: "lHand"},
+    {name: "upper_arm_r", bones: ["rShldrBend"], from: "rShldrBend", to: "rForearmBend"},
+    {name: "forearm_r", bones: ["rForearmBend", "rShldrTwist"], from: "rForearmBend", to: "rHand"},
+    {name: "thigh_l", bones: ["lThighBend"], from: "lThighBend", to: "lShin"},
+    {name: "shin_l", bones: ["lShin", "lThighTwist"], from: "lShin", to: "lFoot"},
+    {name: "thigh_r", bones: ["rThighBend"], from: "rThighBend", to: "rShin"},
+    {name: "shin_r", bones: ["rShin", "rThighTwist"], from: "rShin", to: "rFoot"},
+    {name: "head", bones: ["neckLower", "neckUpper", "head"], from: ["lEar", "rEar"], to: ["lEye", "rEye"]}
+  ];
+  var STEPS = [32, 16, 8, 4, 2, 1, 0.5];
+
+  function isMain(n){ return n && n.inherits("DzFigure") && !(n.getFollowTarget && n.getFollowTarget()); }
+  var fig = null;
+  if (CFG.figure) {
+    fig = Scene.findNodeByLabel(CFG.figure);
+    if (fig && !fig.inherits("DzSkeleton")) fig = null;
+  }
+  if (!fig) {
+    var sel = Scene.getPrimarySelection();
+    if (sel && sel.inherits("DzBone")) sel = sel.getSkeleton();
+    if (isMain(sel)) fig = sel;
+  }
+  if (!fig) {
+    var found = [];
+    for (var i = 0; i < Scene.getNumNodes(); i++) { var n = Scene.getNode(i); if (isMain(n)) found.push(n); }
+    if (found.length != 1) throw new Error((CFG.figure ? "Figure not found: " + CFG.figure + ". " : "") + found.length + " figures in the scene; pass figure (label) to choose one");
+    fig = found[0];
+  }
+
+  function bone(name){ var b = fig.findBone(name); if (!b) throw new Error("Bone not found on " + fig.getLabel() + ": " + name); return b; }
+  function pos(names){
+    if (typeof names == "string") return bone(names).getWSPos();
+    var a = bone(names[0]).getWSPos(), b = bone(names[1]).getWSPos();
+    return new DzVec3((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+  }
+  function sub(a, b){ return [a.x - b.x, a.y - b.y, a.z - b.z]; }
+  function dot(a, b){ return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+  function norm(a){ var l = Math.sqrt(dot(a, a)); return l ? [a[0]/l, a[1]/l, a[2]/l] : a; }
+  function cross(a, b){ return [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]; }
+
+  // Body frame, measured before any change (only limbs and head are rotated below).
+  var ls = pos("lShldrBend"), rs = pos("rShldrBend"), lh = pos("lThighBend"), rh = pos("rThighBend");
+  var left = norm([ls.x - rs.x + lh.x - rh.x, ls.y - rs.y + lh.y - rh.y, ls.z - rs.z + lh.z - rh.z]);
+  var upRaw = [(ls.x + rs.x - lh.x - rh.x) / 2, (ls.y + rs.y - lh.y - rh.y) / 2, (ls.z + rs.z - lh.z - rh.z) / 2];
+  var d0 = dot(upRaw, left);
+  var up = norm([upRaw[0] - d0*left[0], upRaw[1] - d0*left[1], upRaw[2] - d0*left[2]]);
+  var fwd = cross(left, up);
+  function toWorld(t){ return norm([t[0]*left[0] + t[1]*up[0] + t[2]*fwd[0], t[0]*left[1] + t[1]*up[1] + t[2]*fwd[1], t[0]*left[2] + t[1]*up[2] + t[2]*fwd[2]]); }
+  function toBody(w){ return [dot(w, left), dot(w, up), dot(w, fwd)]; }
+
+  var report = [];
+  for (var s = 0; s < SEGMENTS.length; s++) {
+    var seg = SEGMENTS[s];
+    var t = CFG.targets[seg.name];
+    if (!t) continue;
+    var target = toWorld(t);
+    var controls = [];
+    for (var bi = 0; bi < seg.bones.length; bi++) {
+      var b = fig.findBone(seg.bones[bi]);
+      if (!b) continue;
+      var cs = [b.getXRotControl(), b.getYRotControl(), b.getZRotControl()];
+      for (var ci = 0; ci < 3; ci++) {
+        var c = cs[ci];
+        if (c && c.getMax() > c.getMin()) { c.setValue(0); controls.push(c); }
+      }
+    }
+    var cost = function(){ return 1 - dot(norm(sub(pos(seg.to), pos(seg.from))), target); };
+    var best = cost();
+    for (var si = 0; si < STEPS.length; si++) {
+      for (var pass = 0; pass < 4; pass++) {
+        var improved = false;
+        for (var k = 0; k < controls.length; k++) {
+          var ctl = controls[k], v = ctl.getValue();
+          var cands = [Math.min(ctl.getMax(), v + STEPS[si]), Math.max(ctl.getMin(), v - STEPS[si])];
+          for (var m = 0; m < 2; m++) {
+            if (cands[m] == v) continue;
+            ctl.setValue(cands[m]);
+            var cc = cost();
+            if (cc < best - 1e-6) { best = cc; v = cands[m]; improved = true; } else { ctl.setValue(v); }
+          }
+        }
+        if (!improved) break;
+      }
+    }
+    var values = [];
+    for (var k2 = 0; k2 < controls.length; k2++) {
+      var o = controls[k2].getOwner ? controls[k2].getOwner() : null;
+      values.push({bone: o ? o.getName() : null, control: controls[k2].getLabel(), value: Math.round(controls[k2].getValue() * 10) / 10});
+    }
+    var got = toBody(norm(sub(pos(seg.to), pos(seg.from))));
+    var errDeg = Math.acos(Math.max(-1, Math.min(1, 1 - best))) * 180 / Math.PI;
+    report.push({segment: seg.name, error_deg: Math.round(errDeg * 10) / 10,
+      result_dir: [Math.round(got[0]*100)/100, Math.round(got[1]*100)/100, Math.round(got[2]*100)/100], values: values});
+  }
+  if (!report.length) throw new Error("No known segment in targets");
+  return {figure: fig.getLabel(), segments: report};
+})()

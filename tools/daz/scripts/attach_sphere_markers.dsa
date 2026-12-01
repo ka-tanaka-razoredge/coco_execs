@@ -1,0 +1,124 @@
+// Attach sphere markers (diameter 1.3cm) to all TM point nodes, all-in-one version.
+// Consolidated 2026-11-28 from attach_sphere_markers_by_prefix.dsa and the generated
+// per-prefix copies (sl_all / sr_all / fin_all / knot1_all).
+// Verified pattern: sphere_marker_selftest.dsa (posDelta=0, setObject(null) removal OK).
+// Default targets (label prefix -> colour):
+//   TM_SL   -> cyan    (0,200,255)
+//   TM_SR   -> orange  (255,150,0)
+//   TM_FIN  -> yellow  (255,220,0)
+//   TM_KNOT -> magenta (255,0,180)
+// Rebuilds the object if one is already attached. Sets Visible and
+// Visible in Viewport = true (both are required for the markers to draw).
+//
+// Coco (tools/daz/spheres.py) replaces the CFG line below with the requested
+// diameter and targets. A job with exact=true matches the whole label instead of the prefix.
+// The file also runs as is in DAZ Studio with the defaults.
+(function(){
+  var CFG = {"diameter": 1.3, "jobs": [{"prefix": "TM_SL", "r": 0, "g": 200, "b": 255, "exact": false}, {"prefix": "TM_SR", "r": 255, "g": 150, "b": 0, "exact": false}, {"prefix": "TM_FIN", "r": 255, "g": 220, "b": 0, "exact": false}, {"prefix": "TM_KNOT", "r": 255, "g": 0, "b": 180, "exact": false}]}; // COCO_CONFIG
+  var DIAM = CFG.diameter, SIDES = 10, SEGS = 8;
+  var JOBS = CFG.jobs;
+
+  function attachSphere(oNode, diam, sides, segs, CR, CG, CB){
+    var half = diam / 2;
+    var oObject = new DzObject();
+    oObject.name = "pSphereMarker";
+    var oShape = new DzFacetShape();
+    oShape.name = "Default";
+    oShape.setLabel("Default");
+    var oMesh = new DzFacetMesh();
+    var oMat = new DzDefaultMaterial();
+    oMat.name = "Default";
+    oMat.setLabel("Default");
+    try {
+      var dp = oMat.findProperty("Diffuse Color");
+      if (dp) { var c = new Color(); c.setRgb(CR, CG, CB); dp.setColorValue(c); }
+    } catch(e) {}
+    oShape.addMaterial(oMat);
+    oMesh.beginEdit();
+    var oMap = oMesh.getUVs();
+    oMesh.activateMaterial(oMat.name);
+    var nVerts = segs - 1;
+    var nPoleSegs = segs - 2;
+    var nUvOffset = (sides - 1) * 2;
+    oMesh.preSizeVertexArray(sides * nVerts + 2);
+    oMesh.addVertex(0.0, -half, 0.0);
+    oMesh.addVertex(0.0,  half, 0.0);
+    var vecUVs = new DzVec3(0, 0, 0);
+    var nOffset = 0.5 / sides;
+    for (var i = 0; i < sides; i++) {
+      vecUVs.x = i / sides + nOffset; vecUVs.y = 0; oMap.appendPnt2Vec(vecUVs);
+      vecUVs.y = 1; oMap.appendPnt2Vec(vecUVs);
+    }
+    for (var i2 = 0; i2 < sides; i2++) {
+      var a = ((Math.PI * 2) * i2) / sides;
+      var x = Math.sin(a) * half, z = Math.cos(a) * half;
+      vecUVs.x = i2 / sides;
+      for (var j = 0; j < nVerts; j++) {
+        var la = Math.PI * (j + 1) / segs;
+        var y = -Math.cos(la) * half;
+        var s = Math.sin(la);
+        oMesh.addVertex(x * s, y, z * s);
+        vecUVs.y = (j + 1) / segs;
+        oMap.appendPnt2Vec(vecUVs);
+      }
+    }
+    var nSeam = oMap.getNumValues();
+    vecUVs.x = 1;
+    for (var k = 0; k < nVerts; k++) { vecUVs.y = (k + 1) / segs; oMap.appendPnt2Vec(vecUVs); }
+    oMesh.preSizeFacets(sides * (nPoleSegs + 2));
+    var vi = new Array(4), ui = new Array(4);
+    for (var i3 = 0; i3 < sides; i3++) {
+      var nNext = i3 + 1, bSeam = false;
+      if (nNext >= sides) { bSeam = true; nNext = 0; }
+      vi[0]=0; ui[0]=i3*2;
+      vi[1]=nNext*nVerts+2; ui[1]=bSeam ? nSeam : vi[1]+nUvOffset;
+      vi[2]=i3*nVerts+2; ui[2]=vi[2]+nUvOffset;
+      vi[3]=-1; ui[3]=-1;
+      oMesh.addFacet(vi, ui);
+      for (var j2 = 0; j2 < nPoleSegs; j2++) {
+        vi[0]=i3*nVerts+2+j2; ui[0]=vi[0]+nUvOffset;
+        vi[1]=nNext*nVerts+2+j2; ui[1]=bSeam ? nSeam+j2 : vi[1]+nUvOffset;
+        vi[2]=nNext*nVerts+3+j2; ui[2]=bSeam ? nSeam+j2+1 : vi[2]+nUvOffset;
+        vi[3]=i3*nVerts+3+j2; ui[3]=vi[3]+nUvOffset;
+        oMesh.addFacet(vi, ui);
+      }
+      vi[0]=1; ui[0]=i3*2+1;
+      vi[1]=i3*nVerts+nVerts+1; ui[1]=vi[1]+nUvOffset;
+      vi[2]=nNext*nVerts+nVerts+1; ui[2]=bSeam ? nSeam+nPoleSegs : vi[2]+nUvOffset;
+      vi[3]=-1; ui[3]=-1;
+      oMesh.addFacet(vi, ui);
+    }
+    oMesh.finishEdit();
+    oShape.setFacetMesh(oMesh);
+    oObject.addShape(oShape);
+    oNode.setObject(oObject);
+  }
+
+  var report = [];
+  for (var ji = 0; ji < JOBS.length; ji++) {
+    var job = JOBS[ji];
+    var targets = [];
+    for (var i = 0; i < Scene.getNumNodes(); i++) {
+      var n = Scene.getNode(i);
+      var label = n.getLabel();
+      if (job.exact ? label == job.prefix : label.indexOf(job.prefix) == 0) targets.push(n);
+    }
+    var done = 0, maxDelta = 0;
+    for (var t = 0; t < targets.length; t++) {
+      var nd = targets[t];
+      var b = nd.getWSPos();
+      if (nd.getObject()) nd.setObject(null);
+      attachSphere(nd, DIAM, SIDES, SEGS, job.r, job.g, job.b);
+      var pv = nd.findProperty("Visible");
+      if (pv) pv.setBoolValue(true);
+      var p = nd.findProperty("Visible in Viewport");
+      if (p) p.setBoolValue(true);
+      var a2 = nd.getWSPos();
+      var d = Math.abs(a2.x-b.x) + Math.abs(a2.y-b.y) + Math.abs(a2.z-b.z);
+      if (d > maxDelta) maxDelta = d;
+      done++;
+    }
+    report.push({prefix: job.prefix, exact: job.exact, done: done, maxPosDelta: Number(maxDelta.toFixed(4))});
+  }
+  return {diameter: DIAM, jobs: report};
+})()
