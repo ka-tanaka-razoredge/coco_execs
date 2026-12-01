@@ -4,6 +4,7 @@ knowledge
 __pycache__/
 *.pyc
 generated/
+uploads/
 
 # OS/editor artifacts
 .DS_Store
