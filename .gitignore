@@ -13,3 +13,9 @@ README.md:Zone.Identifier
 
 # MediaPipe pose model (download: see README)
 tools/daz/models/
+
+# Canva OAuth token
+.canva_token.json
+
+# Canva MCP OAuth token
+.canva_mcp_token.json

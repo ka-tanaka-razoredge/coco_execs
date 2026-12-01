@@ -1,9 +1,11 @@
 print("FILE =", __file__)
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 import os
 import requests
+import html
 import json
 import re
 import logging
@@ -41,6 +43,34 @@ from tools.daz.agent import (
 from prompt_skills import match_prompt_skill, prompt_skill_messages
 from tools.web_search import search_web
 from tools.pc import call_pc
+from tools.kyoko.agent import (
+    KYOKO_KNOWLEDGE_DIR,
+    KYOKO_TOOL_HANDLERS,
+    KYOKO_TOOL_LIST,
+    KYOKO_TOOL_NAMES,
+    MAX_KYOKO_TOOL_STEPS,
+)
+from tools.vendors.canva import agent as canva_agent
+from tools.vendors.canva_mcp import agent as canva_mcp_agent
+
+# Canva REST API 版 (tools/vendors/canva) のツールを Coco に登録するか。
+# Canva 側で REST APIs を OFF にしたため無効 (2026-12-01)。ソースは残している。
+# 有効にするときは Canva Developer Portal で REST APIs を ON にしてから True にする。
+CANVA_REST_ENABLED = False
+from tools.vendors.canva_mcp.agent import (
+    CANVA_MCP_KNOWLEDGE_DIR,
+    CANVA_MCP_TOOL_HANDLERS,
+    CANVA_MCP_TOOL_LIST,
+    CANVA_MCP_TOOL_NAMES,
+    MAX_CANVA_MCP_TOOL_STEPS,
+)
+from tools.vendors.canva.agent import (
+    CANVA_KNOWLEDGE_DIR,
+    CANVA_TOOL_HANDLERS,
+    CANVA_TOOL_LIST,
+    CANVA_TOOL_NAMES,
+    MAX_CANVA_TOOL_STEPS,
+)
 from tools.wiki_it import WikiIt
 from tools.miranda.tools.wiki_do import WikiDo, create_wiki_do, DEFAULT_WIKI_DO_URL
 
@@ -115,12 +145,25 @@ def _search_terms(query: str) -> set[str]:
     return terms
 
 
+def _knowledge_source(path: Path) -> str:
+    for base in (KNOWLEDGE_DIR.parent, Path(__file__).resolve().parent):
+        if base in path.parents:
+            return path.relative_to(base).as_posix()
+    return str(path)
+
+
 def load_local_knowledge() -> list[dict]:
     documents = []
     for path in sorted(
         {
             path
-            for directory in (KNOWLEDGE_DIR, DAZ_KNOWLEDGE_DIR)
+            for directory in (
+                KNOWLEDGE_DIR,
+                DAZ_KNOWLEDGE_DIR,
+                KYOKO_KNOWLEDGE_DIR,
+                *((CANVA_KNOWLEDGE_DIR,) if CANVA_REST_ENABLED else ()),
+                CANVA_MCP_KNOWLEDGE_DIR,
+            )
             for pattern in ("*.yaml", "*.yml")
             for path in directory.rglob(pattern)
             # learned/ is loaded separately, per passage, by load_learned_knowledge
@@ -136,7 +179,7 @@ def load_local_knowledge() -> list[dict]:
         if content is not None:
             documents.append(
                 {
-                    "_source": str(path.relative_to(KNOWLEDGE_DIR.parent)),
+                    "_source": _knowledge_source(path),
                     "content": content,
                 }
             )
@@ -596,6 +639,9 @@ LLM_TOOL_LIST = [
           }
       }
   },
+  *KYOKO_TOOL_LIST,
+  *(CANVA_TOOL_LIST if CANVA_REST_ENABLED else []),
+  *CANVA_MCP_TOOL_LIST,
   {
       "type": "function",
       "function": {
@@ -758,6 +804,10 @@ TOOL_HANDLERS = {
 
 TOOL_HANDLERS.update(DAZ_TOOL_HANDLERS)
 TOOL_HANDLERS.update(MIRANDA_TOOL_HANDLERS)
+TOOL_HANDLERS.update(KYOKO_TOOL_HANDLERS)
+if CANVA_REST_ENABLED:
+    TOOL_HANDLERS.update(CANVA_TOOL_HANDLERS)
+TOOL_HANDLERS.update(CANVA_MCP_TOOL_HANDLERS)
 
 
 def execute_tool(tool_name: str, args: dict):
@@ -1262,6 +1312,39 @@ def run_wiki_tool_react(messages: list[dict], initial_message: dict) -> tuple[st
     )
 
 
+def run_kyoko_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
+    # SQL エラー時は結果を LLM に返し、SQL を直して再実行させる
+    return run_tool_react(
+        messages,
+        initial_message,
+        allowed_tool_names=KYOKO_TOOL_NAMES,
+        allowed_tools=KYOKO_TOOL_LIST,
+        max_steps=MAX_KYOKO_TOOL_STEPS,
+    )
+
+
+def run_canva_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
+    # 未接続や API エラー時は hint を LLM に返し、再試行または案内させる
+    return run_tool_react(
+        messages,
+        initial_message,
+        allowed_tool_names=CANVA_TOOL_NAMES,
+        allowed_tools=CANVA_TOOL_LIST,
+        max_steps=MAX_CANVA_TOOL_STEPS,
+    )
+
+
+def run_canva_mcp_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
+    # 生成は 1 回でクレジットを消費するため、ステップ数は少なくする
+    return run_tool_react(
+        messages,
+        initial_message,
+        allowed_tool_names=CANVA_MCP_TOOL_NAMES,
+        allowed_tools=CANVA_MCP_TOOL_LIST,
+        max_steps=MAX_CANVA_MCP_TOOL_STEPS,
+    )
+
+
 def _tool_result_message(tool_call_id: str, result) -> dict:
     return {
         "role": "tool",
@@ -1695,6 +1778,66 @@ def handle_store_command(content: str) -> dict:
     return {"status": "success", "answer": "✓ memory.md に記録しました"}
 
 
+@app.get("/canva/oauth/start")
+def canva_oauth_start():
+    try:
+        return RedirectResponse(canva_agent.build_authorize_url())
+    except canva_agent.CanvaAuthError as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+
+@app.get("/canva/oauth/callback")
+def canva_oauth_callback(code: str | None = None, state: str | None = None, error: str | None = None):
+    if error or not code or not state:
+        message = html.escape(error or "code がありません")
+        return HTMLResponse(f"<p>Canva 連携に失敗しました: {message}</p>", status_code=400)
+    # Redirect URL は REST 版と MCP 版で共通。state の接頭辞で振り分ける
+    is_mcp = canva_mcp_agent.owns_state(state)
+    try:
+        if is_mcp:
+            canva_mcp_agent.exchange_code(code, state)
+        else:
+            canva_agent.exchange_code(code, state)
+    except (canva_agent.CanvaAuthError, canva_mcp_agent.CanvaMcpAuthError) as auth_error:
+        logger.warning("Canva OAuth failed: %s", auth_error)
+        return HTMLResponse(
+            f"<p>Canva 連携に失敗しました: {html.escape(str(auth_error))}</p>", status_code=400
+        )
+    label = "Canva (MCP)" if is_mcp else "Canva"
+    return HTMLResponse(f"<p>{label} と接続しました。このタブは閉じて構いません。</p>")
+
+
+@app.get("/canva/status")
+def canva_status():
+    return {"connected": canva_agent.is_connected(), "mcp_connected": canva_mcp_agent.is_connected()}
+
+
+@app.get("/canva/mcp/oauth/start")
+def canva_mcp_oauth_start():
+    try:
+        return RedirectResponse(canva_mcp_agent.build_authorize_url())
+    except canva_mcp_agent.CanvaMcpAuthError as error:
+        raise HTTPException(status_code=500, detail=str(error))
+
+
+@app.get("/canva/mcp/tools")
+def canva_mcp_tools():
+    # 確認用: Canva MCP サーバーが提供するツール名と引数の一覧
+    try:
+        tools = canva_mcp_agent.list_mcp_tools()
+    except canva_mcp_agent.CanvaMcpAuthError as error:
+        raise HTTPException(status_code=401, detail=f"{error}. Open {canva_mcp_agent.START_URL}")
+    except (canva_mcp_agent.CanvaMcpError, requests.RequestException) as error:
+        raise HTTPException(status_code=502, detail=str(error))
+    return {
+        "count": len(tools),
+        "tools": [
+            {"name": t.get("name"), "description": t.get("description"), "input_schema": t.get("inputSchema")}
+            for t in tools
+        ],
+    }
+
+
 @app.post("/ask")
 def ask(req: AskRequest):
     store_content = parse_store_command(req.query)
@@ -1747,6 +1890,36 @@ def ask(req: AskRequest):
 
     if tool_name in DAZ_TOOL_NAMES:
         return run_daz_react(messages, msg)
+
+    if tool_name in KYOKO_TOOL_NAMES:
+        final_answer, kyoko_results = run_kyoko_react(messages, msg)
+        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
+        return {
+            "tool": tool_name,
+            "tool_result": kyoko_results[-1],
+            "tool_results": kyoko_results,
+            "answer": final_answer,
+        }
+
+    if CANVA_REST_ENABLED and tool_name in CANVA_TOOL_NAMES:
+        final_answer, canva_results = run_canva_react(messages, msg)
+        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
+        return {
+            "tool": tool_name,
+            "tool_result": canva_results[-1],
+            "tool_results": canva_results,
+            "answer": final_answer,
+        }
+
+    if tool_name in CANVA_MCP_TOOL_NAMES:
+        final_answer, canva_mcp_results = run_canva_mcp_react(messages, msg)
+        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
+        return {
+            "tool": tool_name,
+            "tool_result": canva_mcp_results[-1],
+            "tool_results": canva_mcp_results,
+            "answer": final_answer,
+        }
 
     if tool_name in MIRANDA_TOOL_NAMES:
         final_answer, wiki_tool_results = run_wiki_tool_react(messages, msg)
