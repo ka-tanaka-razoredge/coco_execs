@@ -30,7 +30,7 @@
 | `Sail` | 1,147 | 614 | ほぼ `contentsForFrontInner` + 位置だけ |
 | `Foundation` | 325 | 244 | **2025年以降の主流の器**(含む隻数: 2024年以前 0、2025年 61、2026年 180)。`discs` はフラットな配列。161隻は「Foundation 1個だけ」 |
 | `Magazine` | 164 | 117 | `discs` は **配列の配列**(`[[disc, …]]`)。`views` は `["vertical"]` の形もある |
-| `DiscForDcoml` | 103 | 65 | `dcoml` |
+| `DiscForDcoml` | 103 | 65 | `dcoml`。**模範は id 427「Dcoml」**(行は `id`/`alias`/`style`/`top`/`left`/`m`/`l`) |
 | `DiscForReadyMade` | 51 | 44 | subType: Cluster 28 / Matrix 10 / Reel 8 / SailingShip 3 / Ms 1 / ReactFlow 1 |
 | `Hand` | 51 | 36 | 中身は `contentsForFrontOuter` |
 | `PastOrFuture` | 47 | 39 | `discs` は配列の配列。`isPast` は必ずある |
