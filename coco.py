@@ -64,6 +64,16 @@ from tools.vendors.canva_mcp.agent import (
     CANVA_MCP_TOOL_NAMES,
     MAX_CANVA_MCP_TOOL_STEPS,
 )
+from tools.hello_mcp.agent import (
+    HELLO_MCP_KNOWLEDGE_DIR,
+    HELLO_MCP_TOOL_HANDLERS,
+    HELLO_MCP_TOOL_LIST,
+)
+from tools.fx_mcp.agent import (
+    FX_MCP_KNOWLEDGE_DIR,
+    FX_MCP_TOOL_HANDLERS,
+    FX_MCP_TOOL_LIST,
+)
 from tools.vendors.canva.agent import (
     CANVA_KNOWLEDGE_DIR,
     CANVA_TOOL_HANDLERS,
@@ -163,6 +173,8 @@ def load_local_knowledge() -> list[dict]:
                 KYOKO_KNOWLEDGE_DIR,
                 *((CANVA_KNOWLEDGE_DIR,) if CANVA_REST_ENABLED else ()),
                 CANVA_MCP_KNOWLEDGE_DIR,
+                HELLO_MCP_KNOWLEDGE_DIR,
+                FX_MCP_KNOWLEDGE_DIR,
             )
             for pattern in ("*.yaml", "*.yml")
             for path in directory.rglob(pattern)
@@ -642,6 +654,8 @@ LLM_TOOL_LIST = [
   *KYOKO_TOOL_LIST,
   *(CANVA_TOOL_LIST if CANVA_REST_ENABLED else []),
   *CANVA_MCP_TOOL_LIST,
+  *HELLO_MCP_TOOL_LIST,
+  *FX_MCP_TOOL_LIST,
   {
       "type": "function",
       "function": {
@@ -748,7 +762,7 @@ LLM_TOOL_LIST = [
           }
       }
   },
-    *MIRANDA_AGENT_TOOL_LIST,
+  *MIRANDA_AGENT_TOOL_LIST,
   {
       "type": "function",
       "function": {
@@ -808,6 +822,8 @@ TOOL_HANDLERS.update(KYOKO_TOOL_HANDLERS)
 if CANVA_REST_ENABLED:
     TOOL_HANDLERS.update(CANVA_TOOL_HANDLERS)
 TOOL_HANDLERS.update(CANVA_MCP_TOOL_HANDLERS)
+TOOL_HANDLERS.update(HELLO_MCP_TOOL_HANDLERS)
+TOOL_HANDLERS.update(FX_MCP_TOOL_HANDLERS)
 
 
 def execute_tool(tool_name: str, args: dict):

@@ -4,12 +4,13 @@
 
 ## 位置付け
 
-Coco は Inference Infrastructure を利用する **LLM Client / Agent** です。推論基盤そのものではありません。
+- `coco.py` は **AI Agent Host**（エージェントの実行基盤）です。正確には **LLM Client 兼 Agent Host / Harness** にあたります。
+- LocalAI / llama は **Inference Server**（エージェント側から見ると **LLM Provider**）です。
 
 | 層 | 担当 |
 | --- | --- |
-| Inference Infrastructure | LocalAI（`LOCALAI_URL`、既定 `http://localhost:8823/v1/chat/completions`）と `llama31`、画像用の `COCO_VISION_MODEL` |
-| LLM Client / Agent | Coco（`coco_execs`） |
+| Inference Infrastructure（Inference Server / LLM Provider） | LocalAI（`LOCALAI_URL`、既定 `http://localhost:8823/v1/chat/completions`）と `llama31`、画像用の `COCO_VISION_MODEL` |
+| LLM Client / Agent Host | Coco（`coco_execs`、本体は `coco.py`） |
 | フロントエンド | `coco_facade`（Next.js） |
 
 - 推論は外部に任せています。`coco.py` / `tools/daz/compare.py` は OpenAI 互換 API に HTTP でリクエストを送るだけで、LLM を読み込んだり推論を実行したりしません。

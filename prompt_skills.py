@@ -30,14 +30,6 @@ coco.SKILL_HANDLERS instead of the LLM; its body is only documentation:
     handler: learn
     ---
 
-A skill with a `handler` runs Python code registered under that name in
-coco.SKILL_HANDLERS instead of the LLM; its body is only documentation:
-
-    ---
-    name: learn
-    trigger: "/learn"
-    handler: learn
-    ---
 Skills are re-read on every call, so adding or editing a SKILL.md needs no restart.
 """
 

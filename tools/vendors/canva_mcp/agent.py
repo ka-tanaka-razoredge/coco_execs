@@ -6,11 +6,11 @@ REST 版 (tools/vendors/canva) とは別のトークンを使う。
   Redirect URL は REST 版と共通 (/canva/oauth/callback)。state でどちらの認可かを判別する。
 - トークンは coco_execs/.canva_mcp_token.json に保存する。
 - MCP は Streamable HTTP (JSON-RPC over HTTP POST)。呼び出しごとに initialize してからツールを呼ぶ。
+  通信部分は汎用クライアント tools/mcp_client.py を使う。
 """
 
 import base64
 import hashlib
-import itertools
 import json
 import os
 import secrets
@@ -20,6 +20,8 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import requests
+
+from tools import mcp_client
 
 COCO_DIR = Path(__file__).resolve().parents[3]
 TOKEN_PATH = COCO_DIR / ".canva_mcp_token.json"
@@ -39,15 +41,10 @@ STATE_TTL_SECONDS = 600
 
 _pending_states: dict[str, tuple[str, float]] = {}
 _lock = threading.Lock()
-_ids = itertools.count(1)
 
-
-class CanvaMcpAuthError(RuntimeError):
-    pass
-
-
-class CanvaMcpError(RuntimeError):
-    pass
+# 汎用クライアントの例外をそのまま使う (既存の呼び出し側との互換のため名前を残す)
+CanvaMcpAuthError = mcp_client.McpAuthError
+CanvaMcpError = mcp_client.McpError
 
 
 def _redirect_uri() -> str:
@@ -153,74 +150,16 @@ def is_connected() -> bool:
 # ---- MCP client (Streamable HTTP) ----------------------------------------
 
 
-def _parse_rpc_response(response: requests.Response) -> dict | None:
-    content_type = response.headers.get("content-type") or ""
-    if "text/event-stream" in content_type:
-        message = None
-        for line in response.text.splitlines():
-            if line.startswith("data:"):
-                data = json.loads(line[5:].strip())
-                if "result" in data or "error" in data:
-                    message = data
-        return message
-    if not response.text.strip():
-        return None
-    return response.json()
+class McpSession(mcp_client.McpSession):
+    """Canva MCP 用のセッション。接続先と Bearer トークンだけを決める。"""
 
-
-class McpSession:
     def __init__(self) -> None:
-        self.headers = {
-            "Authorization": f"Bearer {get_access_token()}",
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        result = self._rpc(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "coco", "version": "1.0"},
-            },
+        super().__init__(
+            MCP_URL,
+            headers={"Authorization": f"Bearer {get_access_token()}"},
+            timeout=REQUEST_TIMEOUT,
+            protocol_version=PROTOCOL_VERSION,
         )
-        version = result.get("protocolVersion")
-        if version:
-            self.headers["MCP-Protocol-Version"] = version
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-
-    def _post(self, body: dict) -> requests.Response:
-        response = requests.post(MCP_URL, headers=self.headers, json=body, timeout=REQUEST_TIMEOUT)
-        session_id = response.headers.get("mcp-session-id")
-        if session_id:
-            self.headers["Mcp-Session-Id"] = session_id
-        if response.status_code == 401:
-            raise CanvaMcpAuthError(f"unauthorized: {response.text[:200]}")
-        if response.status_code >= 400:
-            raise CanvaMcpError(f"MCP HTTP {response.status_code}: {response.text[:300]}")
-        return response
-
-    def _rpc(self, method: str, params: dict | None = None) -> dict:
-        body = {"jsonrpc": "2.0", "id": next(_ids), "method": method}
-        if params is not None:
-            body["params"] = params
-        message = _parse_rpc_response(self._post(body))
-        if message is None:
-            raise CanvaMcpError(f"no response to {method}")
-        if "error" in message:
-            raise CanvaMcpError(f"{method} failed: {message['error']}")
-        return message["result"]
-
-    def list_tools(self) -> list[dict]:
-        tools, cursor = [], None
-        while True:
-            result = self._rpc("tools/list", {"cursor": cursor} if cursor else {})
-            tools.extend(result.get("tools", []))
-            cursor = result.get("nextCursor")
-            if not cursor:
-                return tools
-
-    def call_tool(self, name: str, arguments: dict) -> dict:
-        return self._rpc("tools/call", {"name": name, "arguments": arguments})
 
 
 def list_mcp_tools() -> list[dict]:
@@ -259,8 +198,7 @@ def _result_data(result: dict) -> dict:
 
 
 def _result_text(result: dict) -> str:
-    texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
-    return " ".join(texts)[:500]
+    return mcp_client.result_text(result)[:500]
 
 
 def _error_result(message: str, hint: str) -> dict:

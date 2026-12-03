@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 
+from tools.miranda.tools.hideko import TOOL_SPEC as HIDEKO_TOOL_SPEC, generate_discs
 from tools.miranda.tools.get_tweets import (
     TWEETS_TOOL_SPEC,
     get_tweets,
@@ -177,6 +178,7 @@ MIRANDA_TOOL_LIST = [
     MirandaAgent.tool_spec,
     QUERY_RAZOR_EDGE_TOOL_SPEC,
     TWEETS_TOOL_SPEC,
+    HIDEKO_TOOL_SPEC,
 ]
 
 MIRANDA_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_TOOL_LIST}
@@ -189,4 +191,6 @@ MIRANDA_TOOL_HANDLERS = {
         limit=args.get("limit", 100),
         keyword=args.get("keyword"),
     ),
+    # 文字列で返すと Coco が JSON 化するときに二重にエスケープされるので、配列のまま返す
+    "hideko": lambda args: generate_discs(args["text"]),
 }
