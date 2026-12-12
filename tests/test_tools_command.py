@@ -162,6 +162,16 @@ def test_missing_prompt_shows_usage(monkeypatch):
         assert "使い方" in result["answer"]
 
 
+def test_no_tool_name_lists_available_tools(monkeypatch):
+    monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
+
+    for query in ("/tools", "/tools:", "/tools   ", "/tools 今日の天気"):
+        result = coco.ask(coco.AskRequest(query=query))
+        assert result["status"] == "error"
+        assert "使い方" in result["answer"]
+        assert "web_search" in result["answer"].split("使えるツール:")[1]
+
+
 def test_daz_tool_hands_off_to_daz_flow(monkeypatch):
     no_rag(monkeypatch)
     monkeypatch.setattr(

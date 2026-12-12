@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_api
-from tools.wiki_it import BasicAuthTransport
+from tools.shiki.tools.wiki_it import BasicAuthTransport
 
 
 class RetrieveKnowledgeTests(unittest.TestCase):
