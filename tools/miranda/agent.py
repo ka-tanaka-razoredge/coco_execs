@@ -184,6 +184,7 @@ MIRANDA_TOOL_LIST = [
 MIRANDA_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_TOOL_LIST}
 
 MIRANDA_TOOL_HANDLERS = {
+    "wiki_do": lambda args: handle_wiki_do(args),
     "miranda": lambda args: handle_wiki_do(args),
     "query_razor_edge": lambda args: query_razor_edge(args["query"]),
     "get_tweets": lambda args: get_tweets(

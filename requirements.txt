@@ -6,3 +6,5 @@ duckduckgo-search==8.1.1
 Pillow==12.3.0
 mediapipe==1.2.3
 PyMySQL==1.2.4
+PyMuPDF==1.28.2
+pytesseract==0.3.13

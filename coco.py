@@ -8,6 +8,7 @@ import requests
 import html
 import json
 import re
+import contextvars
 import logging
 import threading
 import time
@@ -27,6 +28,7 @@ from tools.miranda.agent import (
     MirandaAgent,
 )
 from tools.powershell import run_powershell
+from tools.shell import run_shell
 from tools.daz.errors import DazUserMessage
 from tools.daz.agent import (
     DAZ_KNOWLEDGE_DIR,
@@ -286,8 +288,66 @@ def _load_learned_file(path: Path) -> list[dict]:
     return documents
 
 
+# /learn writes this marker into its OCR .md; those files are skipped by RAG
+# because the same text is already loaded from the YAML passages.
+LEARN_MARKDOWN_MARKER = "<!-- coco:learn-ocr -->"
+LEARNED_MARKDOWN_HEADING_LIMIT = 40
+
+
+def _split_markdown_sections(text: str) -> list[tuple[str, list[str]]]:
+    """Split Markdown into (heading, non-empty lines) sections."""
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    for line in text.splitlines():
+        heading = re.match(r"^#{1,6}\s+(.+)$", line.strip())
+        if heading:
+            sections.append((heading.group(1).strip(), []))
+        elif line.strip():
+            sections[-1][1].append(line.strip())
+    return [(heading, lines) for heading, lines in sections if lines]
+
+
+def _load_learned_markdown(path: Path) -> list[dict]:
+    mtime = path.stat().st_mtime
+    cached = _learned_file_cache.get(path)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    documents = []
+    if LEARN_MARKDOWN_MARKER not in text:
+        base = {"_source": f"learned/{path.name}", "category": path.stem}
+        index = 0
+        for heading, lines in _split_markdown_sections(text):
+            prefix = f"[{heading[:LEARNED_MARKDOWN_HEADING_LIMIT]}] " if heading else ""
+            size = LEARN_CHUNK_CHARS - len(prefix)
+            current = ""
+            passages = []
+            for line in lines:
+                for piece in (line[start:start + size] for start in range(0, len(line), size)):
+                    if current and len(current) + len(piece) + 1 > size:
+                        passages.append(current)
+                        current = piece
+                    else:
+                        current = f"{current}\n{piece}" if current else piece
+            if current:
+                passages.append(current)
+            for passage in passages:
+                index += 1
+                documents.append(
+                    {
+                        **base,
+                        "key": f"{path.stem}#{index}",
+                        "content": prefix + passage,
+                        "passage": True,
+                    }
+                )
+
+    _learned_file_cache[path] = (mtime, documents)
+    return documents
+
+
 def load_learned_knowledge() -> list[dict]:
-    """Load all learned information from the learned directory."""
+    """Load all learned information (YAML entries and Markdown notes) from the learned directory."""
     learning_dir = KNOWLEDGE_DIR / "learned"
     if not learning_dir.exists():
         return []
@@ -295,6 +355,8 @@ def load_learned_knowledge() -> list[dict]:
     documents = []
     for path in sorted(learning_dir.glob("*.yaml")):
         documents.extend(_load_learned_file(path))
+    for path in sorted(learning_dir.glob("*.md")):
+        documents.extend(_load_learned_markdown(path))
     return documents
 
 
@@ -675,11 +737,28 @@ LLM_TOOL_LIST = [
       "type": "function",
       "function": {
           "name": "run_powershell",
-          "description": "Execute Windows PowerShell commands",
+          "description": "Execute Windows PowerShell commands on the Windows host. Use only for Windows commands and Windows paths (e.g. C:\\...). For Linux commands such as ls -la or Linux paths such as /var/tmp, use run_shell instead.",
           "parameters": {
               "type": "object",
               "properties": {
                   "command": {"type": "string"}
+              },
+              "required": ["command"]
+          }
+      }
+  },
+  {
+      "type": "function",
+      "function": {
+          "name": "run_shell",
+          "description": "Execute a Linux bash command on the Linux (WSL) machine where Coco runs. Use for Linux commands (ls, cat, grep, df, etc.) and Linux paths such as /var/tmp or /home. Pass the command exactly as the user wrote it.",
+          "parameters": {
+              "type": "object",
+              "properties": {
+                  "command": {
+                      "type": "string",
+                      "description": "The bash command to run. Example: ls -la /var/tmp"
+                  }
               },
               "required": ["command"]
           }
@@ -810,6 +889,7 @@ TOOL_HANDLERS = {
     "sitri": lambda args: call_pc(args["query"]),
     "generate_image": lambda args: generate_image(args["prompt"]),
     "run_powershell": lambda args: run_powershell(args["command"]),
+    "run_shell": lambda args: run_shell(args["command"]),
     "get_wiki_it_page": lambda args: get_wiki_it().get_page(args["page"]),
     "list_wiki_it_pages": lambda args: get_wiki_it().list_pages(),
     "search_wiki_it": lambda args: get_wiki_it().search(args["keyword"]),
@@ -826,7 +906,42 @@ TOOL_HANDLERS.update(HELLO_MCP_TOOL_HANDLERS)
 TOOL_HANDLERS.update(FX_MCP_TOOL_HANDLERS)
 
 
+class RequestCancelled(Exception):
+    """The user pressed stop for this /ask request (POST /cancel)."""
+
+
+# A cancel may arrive before /ask registers its request_id, or after it ends,
+# so cancel events are kept for a while and dropped when they get old.
+CANCEL_KEEP_SECONDS = 600
+_cancel_lock = threading.Lock()
+_cancel_events: dict[str, tuple[threading.Event, float]] = {}
+_current_cancel: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "current_cancel", default=None
+)
+
+
+def cancel_event_for(request_id: str) -> threading.Event:
+    now = time.time()
+    with _cancel_lock:
+        for key, (_, created) in list(_cancel_events.items()):
+            if now - created > CANCEL_KEEP_SECONDS:
+                del _cancel_events[key]
+        entry = _cancel_events.get(request_id)
+        if entry is None:
+            entry = (threading.Event(), now)
+            _cancel_events[request_id] = entry
+        return entry[0]
+
+
+def raise_if_cancelled() -> None:
+    """Stop before calling the LLM or running a tool once the user pressed stop."""
+    event = _current_cancel.get()
+    if event is not None and event.is_set():
+        raise RequestCancelled()
+
+
 def execute_tool(tool_name: str, args: dict):
+    raise_if_cancelled()
     try:
         handler = TOOL_HANDLERS[tool_name]
     except KeyError as error:
@@ -844,6 +959,11 @@ def execute_tool(tool_name: str, args: dict):
 
 class AskRequest(BaseModel):
     query: str
+    request_id: str | None = None
+
+
+class CancelRequest(BaseModel):
+    request_id: str
 
 
 class LearnRequest(BaseModel):
@@ -1117,6 +1237,14 @@ def build_tool_error_answer(user_input: str, tool_name: str, result: dict) -> st
 
 
 def call_llm(messages, tools=None):
+    raise_if_cancelled()
+    response = _call_llm(messages, tools)
+    # The reply may be a tool call made after the user pressed stop: drop it.
+    raise_if_cancelled()
+    return response
+
+
+def _call_llm(messages, tools=None):
     payload = {
         "model": MODEL,
         "messages": messages,
@@ -1468,11 +1596,22 @@ LEARN_PDF_OCR_DPI = 200
 LEARN_OCR_LANG = os.environ.get("LEARN_OCR_LANG", "jpn+eng")
 # Keep passages under RAG_PROMPT_VALUE_LIMIT so they are not truncated in the prompt.
 LEARN_CHUNK_CHARS = 550
+# /learn file reads local PDFs only under these directories (colon-separated in the env var).
+LEARN_FILE_ALLOWED_DIRS = [
+    Path(directory)
+    for directory in os.environ.get(
+        "LEARN_FILE_ALLOWED_DIRS",
+        f"/var/tmp:{Path(__file__).resolve().parent / 'uploads'}",
+    ).split(":")
+    if directory
+]
 LEARN_USAGE = (
     "使い方:\n"
     "- /learn <category> <key> <内容>  (例: /learn preferences language 日本語で回答)\n"
     "- /learn url <category> <key> <PDFのURL>  (バックグラウンドで読み込み・OCR)\n"
-    "- /learn status  (URL学習の進捗確認)"
+    "- /learn file <category> <key> <PDFのパス>  (/var/tmp か uploads/ 内のPDF。バックグラウンドで読み込み・OCR)\n"
+    "- /learn status  (URL・ファイル学習の進捗確認)\n"
+    "PDFの学習では、OCR結果をそのまま knowledge/learned/<category>_<key>.md にも書き出します"
 )
 
 learn_jobs: dict[str, dict] = {}
@@ -1564,15 +1703,65 @@ def _update_learn_job(job_id: str, **fields) -> None:
         learn_jobs[job_id].update(fields)
 
 
-def _run_learn_url_job(job_id: str, category: str, key: str, url: str) -> None:
+def write_learned_markdown(
+    category: str, key: str, source: str, pages: list[tuple[int, str]], stats: dict
+) -> str:
+    """Write the extracted page texts, unedited, to knowledge/learned/<category>_<key>.md."""
+    learning_dir = KNOWLEDGE_DIR / "learned"
+    learning_dir.mkdir(parents=True, exist_ok=True)
+    markdown_path = learning_dir / f"{category}_{key}.md"
+
+    lines = [
+        LEARN_MARKDOWN_MARKER,
+        f"# {category}/{key}",
+        "",
+        f"- 入手元: {source}",
+        f"- ページ: {stats['pages_read']}/{stats['pages_total']} (OCR {stats['ocr_pages']}ページ)",
+        "- 本ファイルの性質: PDFのテキスト・OCR結果をそのまま書き出したもの (誤字は未修正)",
+        "",
+    ]
+    for page_number, text in pages:
+        lines += [f"## p.{page_number}", "", text, ""]
+
+    markdown_path.write_text("\n".join(lines), encoding="utf-8")
+    return str(markdown_path)
+
+
+def _download_pdf(url: str) -> bytes:
+    response = requests.get(requote_uri(url), timeout=60)
+    response.raise_for_status()
+    pdf_bytes = response.content
+    content_type = response.headers.get("content-type", "")
+    if "pdf" not in content_type.lower() and not pdf_bytes.startswith(b"%PDF"):
+        raise ValueError(f"PDFではありません (Content-Type: {content_type or 'unknown'})")
+    return pdf_bytes
+
+
+def resolve_learn_file(path_text: str) -> Path:
+    """Resolve a /learn file path, allowing only PDFs under LEARN_FILE_ALLOWED_DIRS."""
+    path = Path(path_text).expanduser().resolve()
+    allowed_dirs = [directory.resolve() for directory in LEARN_FILE_ALLOWED_DIRS]
+    if not any(path.is_relative_to(directory) for directory in allowed_dirs):
+        allowed = ", ".join(str(directory) for directory in allowed_dirs)
+        raise ValueError(f"読み込めるのは次のディレクトリ内のファイルだけです: {allowed}")
+    if path.suffix.lower() != ".pdf":
+        raise ValueError(f"PDFではありません: {path}")
+    if not path.is_file():
+        raise ValueError(f"ファイルが見つかりません: {path}")
+    return path
+
+
+def _read_pdf_file(path: Path) -> bytes:
+    pdf_bytes = path.read_bytes()
+    if not pdf_bytes.startswith(b"%PDF"):
+        raise ValueError(f"PDFではありません: {path}")
+    return pdf_bytes
+
+
+def _run_learn_job(job_id: str, category: str, key: str, source: str, load_pdf) -> None:
     try:
         _update_learn_job(job_id, state="downloading")
-        response = requests.get(requote_uri(url), timeout=60)
-        response.raise_for_status()
-        pdf_bytes = response.content
-        content_type = response.headers.get("content-type", "")
-        if "pdf" not in content_type.lower() and not pdf_bytes.startswith(b"%PDF"):
-            raise ValueError(f"PDFではありません (Content-Type: {content_type or 'unknown'})")
+        pdf_bytes = load_pdf()
 
         _update_learn_job(job_id, state="extracting")
         pages, stats = extract_pdf_pages(
@@ -1586,40 +1775,60 @@ def _run_learn_url_job(job_id: str, category: str, key: str, url: str) -> None:
         file_path = save_learning(
             category,
             key,
-            f"PDF {url} ({stats['pages_read']} pages, {len(chunks)} passages)",
+            f"PDF {source} ({stats['pages_read']} pages, {len(chunks)} passages)",
             chunks=chunks,
-            source=url,
+            source=source,
         )
-        _update_learn_job(job_id, state="done", chunks=len(chunks), file_path=file_path, **stats)
-        logger.info("Learned %s from %s: %d passages", job_id, url, len(chunks))
+        markdown_path = write_learned_markdown(category, key, source, pages, stats)
+        _update_learn_job(
+            job_id,
+            state="done",
+            chunks=len(chunks),
+            file_path=file_path,
+            markdown_path=markdown_path,
+            **stats,
+        )
+        logger.info("Learned %s from %s: %d passages", job_id, source, len(chunks))
     except Exception as error:
-        logger.exception("Learning from URL failed: %s", url)
+        logger.exception("Learning from PDF failed: %s", source)
         _update_learn_job(job_id, state="error", error=str(error))
 
 
-def start_learn_url_job(category: str, key: str, url: str) -> str:
+def _start_learn_job(category: str, key: str, source: str, load_pdf, action_text: str) -> str:
     job_id = f"{category}/{key}"
     with learn_jobs_lock:
         existing = learn_jobs.get(job_id)
         if existing and existing["state"] in ("queued", "downloading", "extracting"):
             return f"'{job_id}' は学習中です。/learn status で進捗を確認できます"
-        learn_jobs[job_id] = {"state": "queued", "url": url, "started_at": time.time()}
+        learn_jobs[job_id] = {"state": "queued", "source": source, "started_at": time.time()}
 
     threading.Thread(
-        target=_run_learn_url_job, args=(job_id, category, key, url), daemon=True
+        target=_run_learn_job, args=(job_id, category, key, source, load_pdf), daemon=True
     ).start()
     return (
         f"学習を開始しました: '{key}' ({category})\n"
-        f"PDFのダウンロードとテキスト抽出・OCRをバックグラウンドで実行しています。"
+        f"{action_text}とテキスト抽出・OCRをバックグラウンドで実行しています。"
         f"スキャンPDFは1ページ数秒かかります。/learn status で進捗を確認できます"
     )
+
+
+def start_learn_url_job(category: str, key: str, url: str) -> str:
+    return _start_learn_job(category, key, url, lambda: _download_pdf(url), "PDFのダウンロード")
+
+
+def start_learn_file_job(category: str, key: str, path_text: str) -> str:
+    try:
+        path = resolve_learn_file(path_text)
+    except ValueError as error:
+        return f"✗ {error}"
+    return _start_learn_job(category, key, str(path), lambda: _read_pdf_file(path), "PDFの読み込み")
 
 
 def format_learn_status() -> str:
     with learn_jobs_lock:
         jobs = {job_id: dict(job) for job_id, job in learn_jobs.items()}
     if not jobs:
-        return "実行中・完了済みのURL学習はありません（サーバ再起動で履歴は消えます）"
+        return "実行中・完了済みのURL・ファイル学習はありません（サーバ再起動で履歴は消えます）"
 
     lines = []
     for job_id, job in jobs.items():
@@ -1628,7 +1837,8 @@ def format_learn_status() -> str:
         if state == "done":
             lines.append(
                 f"✓ {job_id}: 完了 — {job['pages_read']}ページ (OCR {job['ocr_pages']}ページ), "
-                f"{job['chunks']}パッセージを保存 ({elapsed}秒)"
+                f"{job['chunks']}パッセージを保存 ({elapsed}秒)\n"
+                f"  Markdown: {job['markdown_path']}"
             )
         elif state == "error":
             lines.append(f"✗ {job_id}: 失敗 — {job['error']}")
@@ -1647,9 +1857,10 @@ def parse_learn_command(query: str) -> dict | None:
     Formats:
     - /learn category key "content"  [#tags: a, b]
     - /learn url category key https://example.com/file.pdf
+    - /learn file category key /var/tmp/dir/file.pdf  (the path may contain spaces)
     - /learn status
 
-    Returns a dict with an "action" ("text", "url", "status" or "usage"),
+    Returns a dict with an "action" ("text", "url", "file", "status" or "usage"),
     or None when the input is not a learn command.
     """
     text = query.strip()
@@ -1663,6 +1874,12 @@ def parse_learn_command(query: str) -> dict | None:
     if url_match:
         category, key, url = url_match.groups()
         return {"action": "url", "category": category, "key": key, "url": url}
+
+    file_match = re.match(rf"^{LEARN_COMMAND_PREFIX}\s+file\s+(\w+)\s+(\w+)\s+(\S.*)$", text)
+    if file_match:
+        category, key, path = file_match.groups()
+        path = re.sub(r'^["\']|["\']$', '', path.strip())
+        return {"action": "file", "category": category, "key": key, "path": path}
 
     match = re.match(rf"^{LEARN_COMMAND_PREFIX}\s+(\w+)\s+(\w+)\s+(.+)$", text, re.DOTALL)
     if not match:
@@ -1692,6 +1909,10 @@ def handle_learn_command(learn_cmd: dict) -> dict:
     if action == "url":
         message = start_learn_url_job(learn_cmd["category"], learn_cmd["key"], learn_cmd["url"])
         return {"status": "accepted", "answer": message}
+    if action == "file":
+        message = start_learn_file_job(learn_cmd["category"], learn_cmd["key"], learn_cmd["path"])
+        status = "error" if message.startswith("✗") else "accepted"
+        return {"status": status, "answer": message}
 
     try:
         file_path = save_learning(
@@ -1762,10 +1983,164 @@ def run_prompt_skill(skill, trigger: str, text: str) -> dict:
     return {"skill": skill.name, "answer": msg.get("content", "")}
 
 
+TOOLS_COMMAND = re.compile(
+    r"^/tools(?=[:\s]|$):?\s*([A-Za-z0-9_.\-]+(?:\s*,\s*[A-Za-z0-9_.\-]+)*)?\s*(.*)$", re.DOTALL
+)
+TOOLS_COMMAND_MAX_STEPS = 5
+TOOLS_USAGE = (
+    "使い方: /tools <tool>[, <tool>...] <依頼文>\n"
+    "例: /tools web_search, run_shell 最新の Python のバージョンを調べて、手元の python3 と比べて"
+)
+
+
+def parse_tools_command(query: str) -> tuple[list[str], str] | None:
+    """`/tools a, b <依頼文>` (`/tools:` も可) を ([a, b], 依頼文) にする。
+
+    /tools コマンドでなければ (`/toolsx` など) None。ツール名がなければ names は空。
+    """
+    match = TOOLS_COMMAND.match(query.strip())
+    if match is None:
+        return None
+    names = []
+    for name in (match.group(1) or "").split(","):
+        if not name.strip():
+            continue
+        name = name.strip()
+        if name not in names:
+            names.append(name)
+    return names, match.group(2).strip()
+
+
+def _available_tool_lists() -> dict[str, dict]:
+    tools = {tool["function"]["name"]: tool for tool in LLM_TOOL_LIST}
+    if CANVA_REST_ENABLED:
+        tools.update({tool["function"]["name"]: tool for tool in CANVA_TOOL_LIST})
+    return {name: tool for name, tool in tools.items() if name in TOOL_HANDLERS}
+
+
+def _tools_response(names: list[str], answer: str, results: list, last_tool: str | None) -> dict:
+    return {
+        "skill": "tools",
+        "tools": names,
+        "tool": last_tool,
+        "tool_result": results[-1] if results else None,
+        "tool_results": results,
+        "answer": answer,
+    }
+
+
+def run_tools_skill(query: str) -> dict | None:
+    """/tools コマンド: 指定したツールだけを LLM に渡して使わせる。"""
+    parsed = parse_tools_command(query)
+    if parsed is None:
+        return None
+    names, user_input = parsed
+    if not names or not user_input:
+        return {"status": "error", "skill": "tools", "answer": TOOLS_USAGE}
+
+    available = _available_tool_lists()
+    unknown = [name for name in names if name not in available]
+    if unknown:
+        return {
+            "status": "error",
+            "skill": "tools",
+            "answer": (
+                f"不明なツール: {', '.join(unknown)}\n"
+                f"使えるツール: {', '.join(sorted(available))}"
+            ),
+        }
+    selected = [available[name] for name in names]
+    tool_names = ", ".join(names)
+
+    messages = rag_messages(user_input, retrieve_knowledge(user_input))
+    messages[0] = {
+        **messages[0],
+        "content": (
+            f"{messages[0]['content']}\n\n"
+            f"The user requires you to use these tool(s) for this request: {tool_names}. "
+            "Call them to get the information you need before answering. "
+            "Do not answer from memory alone, and do not use any other tool."
+        ),
+    }
+
+    msg, llm_error = extract_assistant_message(call_llm(messages, tools=selected))
+    if llm_error is not None:
+        return _tools_response(names, llm_error, [], None)
+    if not msg.get("tool_calls"):
+        # 小さいモデルはツールを呼ばずに答えることがあるので、1 回だけ促す
+        nudge = messages + [
+            {"role": "assistant", "content": msg.get("content") or ""},
+            {"role": "user", "content": f"Use the tool(s) {tool_names} to answer my request."},
+        ]
+        retry_msg, llm_error = extract_assistant_message(call_llm(nudge, tools=selected))
+        if llm_error is None and retry_msg.get("tool_calls"):
+            messages, msg = nudge, retry_msg
+
+    conversation = list(messages)
+    results = []
+    last_tool = None
+    for step in range(TOOLS_COMMAND_MAX_STEPS):
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            break
+        tool_call = tool_calls[0]
+        tool_name = tool_call["function"]["name"]
+
+        if tool_name in names and tool_name in DAZ_TOOL_NAMES:
+            # シーン変更のユーザー確認を DAZ の処理に任せる
+            response = run_daz_react(conversation, msg, results)
+            return {"skill": "tools", "tools": names, **response}
+
+        try:
+            args = json.loads(tool_call["function"].get("arguments") or "{}")
+        except ValueError as error:
+            args = None
+            result = {"tool_name": tool_name, "error": f"Tool arguments are not valid JSON: {error}"}
+        if args is not None:
+            if tool_name not in names:
+                result = {
+                    "tool_name": tool_name,
+                    "error": f"Only these tools may be used for this request: {tool_names}",
+                }
+            elif tool_name == "generate_image":
+                job = start_image_job(args.get("prompt", user_input))
+                return _tools_response(
+                    names,
+                    f"画像を生成しています（バックグラウンド実行中）。\nprompt: {job['prompt']}",
+                    [*results, job],
+                    tool_name,
+                )
+            else:
+                result = execute_tool(tool_name, args)
+                last_tool = tool_name
+
+        results.append(result)
+        conversation.extend(
+            [
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": [tool_call],
+                },
+                _tool_result_message(tool_call["id"], result),
+            ]
+        )
+        last_step = step == TOOLS_COMMAND_MAX_STEPS - 1
+        msg, llm_error = extract_assistant_message(
+            call_llm(conversation, tools=None if last_step else selected)
+        )
+        if llm_error is not None:
+            return _tools_response(names, llm_error, results, last_tool)
+
+    answer = maybe_rewrite_media_refusal(user_input, msg.get("content") or "")
+    return _tools_response(names, answer, results, last_tool)
+
+
 # Skills whose SKILL.md has `handler: <name>` run these instead of the LLM.
 # A handler returns None when the input is not really its command.
 SKILL_HANDLERS = {
     "learn": run_learn_skill,
+    "tools": run_tools_skill,
 }
 
 
@@ -1856,6 +2231,29 @@ def canva_mcp_tools():
 
 @app.post("/ask")
 def ask(req: AskRequest):
+    if not req.request_id:
+        return _ask(req)
+
+    token = _current_cancel.set(cancel_event_for(req.request_id))
+    try:
+        raise_if_cancelled()
+        return _ask(req)
+    except RequestCancelled:
+        logger.info("Request %s was cancelled by the user", req.request_id)
+        return {"cancelled": True, "answer": "停止しました。"}
+    finally:
+        _current_cancel.reset(token)
+        with _cancel_lock:
+            _cancel_events.pop(req.request_id, None)
+
+
+@app.post("/cancel")
+def cancel(req: CancelRequest):
+    cancel_event_for(req.request_id).set()
+    return {"status": "cancelled", "request_id": req.request_id}
+
+
+def _ask(req: AskRequest):
     store_content = parse_store_command(req.query)
     if store_content is not None:
         return handle_store_command(store_content)
