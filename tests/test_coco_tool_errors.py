@@ -7,7 +7,7 @@ from xmlrpc.client import DateTime
 import coco
 from tools.miranda.agent import MirandaAgent
 from tools.miranda.tools.get_tweets import DEFAULT_TWEETS_URL, get_tweets
-from tools.miranda.tools.query_razor_edge import (
+from tools.miranda.tools.andy.tools.query_razor_edge import (
     DEFAULT_ANDY_USERS_INDEX_URL,
     DEFAULT_GOLD_LOGIN_URL,
     DEFAULT_RAZOR_EDGE_QUERY_URL,
@@ -19,7 +19,7 @@ class MirandaPromptTests(unittest.TestCase):
     def test_razor_edge_guidance_answers_from_results_instead_of_echoing_them(self) -> None:
         prompt = MirandaAgent.system_prompt
 
-        self.assertIn("answer the user's question using the returned rows", prompt)
+        self.assertIn("Use andy for any question about the razoredge database", prompt)
         self.assertIn("do not return raw SQL, JSON, or database rows verbatim", prompt)
         self.assertIn("If the results are empty or insufficient, say so and do not guess", prompt)
 
@@ -514,10 +514,13 @@ class WikiToolReactTests(unittest.TestCase):
                 clear=True,
             ),
             patch.object(query_razor_edge.__globals__["requests"], "Session", return_value=session),
-            patch.object(query_razor_edge.__globals__["requests"], "get", return_value=legacy_401_response),
+            patch.object(query_razor_edge.__globals__["requests"], "get", return_value=legacy_401_response) as get,
         ):
             with self.assertRaisesRegex(requests.HTTPError, "apache_basic_plus_cakephp_session returned status 400"):
                 query_razor_edge("SELECT DISTINCT(resource) FROM sailing_ship")
+
+        # 400 は認証の問題ではないので、ほかの認証方式は試さない
+        get.assert_not_called()
 
     def test_query_razor_edge_rejects_non_read_only_sql(self) -> None:
         with self.assertRaisesRegex(ValueError, "Only read-only queries are allowed"):

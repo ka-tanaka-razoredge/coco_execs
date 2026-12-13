@@ -19,3 +19,6 @@ tools/daz/models/
 
 # Canva MCP OAuth token
 .canva_mcp_token.json
+
+# Logs
+*.log

@@ -5,6 +5,40 @@ from xmlrpc.client import ServerProxy, Transport
 
 DEFAULT_WIKI_DO_URL = "https://razor-edge.net/study/do/dokuwiki_observee/lib/exe/xmlrpc.php"
 
+TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "wiki_do",
+        "description": (
+            "Access DokuWiki via wiki_do. All page content uses DokuWiki markup, not standard "
+            "Markdown. If the page name is not known, call action=search first and then "
+            "action=get_page for the best candidate. Use put_page only when the user explicitly "
+            "asks to write, and write DokuWiki markup. Supported actions: get_page, list_pages, "
+            "search, put_page."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["get_page", "list_pages", "search", "put_page"],
+                },
+                "page": {"type": "string"},
+                "keyword": {"type": "string"},
+                "text": {
+                    "type": "string",
+                    "description": (
+                        "DokuWiki markup text to write. Do not use standard Markdown unless "
+                        "it is also valid DokuWiki syntax."
+                    ),
+                },
+                "summary": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
 
 class BasicAuthTransport(Transport):
     def __init__(self, user: str, password: str):

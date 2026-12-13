@@ -19,6 +19,8 @@ f"Miranda agent guidance: {MirandaAgent.system_prompt} "
 ```
 
 **2. `tool_spec`：LLM に渡すツール定義（`miranda` ツール）になる**
+
+> 2026-12-13: `tool_spec`(`miranda` ツール = `wiki_do` の別名)は廃止しました。wiki_do のツール定義は `tools/miranda/tools/wiki_do.py` の `TOOL_SPEC` に移り、`MIRANDA_TOOL_LIST` の先頭に入っています。以下は廃止前の記録です。
 - [agent.py:176-180](coco_execs/tools/miranda/agent.py#L176-L180) の `MIRANDA_TOOL_LIST` に、`query_razor_edge` と `get_tweets` と一緒に入ります。
 - coco.py ではこれを `MIRANDA_AGENT_TOOL_LIST` として読み込み、次の2か所で使います。
   - [coco.py:758](coco_execs/coco.py#L758)：全体のツール一覧 `LLM_TOOL_LIST` に展開

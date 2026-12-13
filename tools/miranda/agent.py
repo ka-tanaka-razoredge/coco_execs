@@ -4,21 +4,28 @@ from pathlib import Path
 
 import yaml
 
+from tools.miranda.tools.andy import TOOL_SPEC as ANDY_TOOL_SPEC, andy
 from tools.miranda.tools.hideko import TOOL_SPEC as HIDEKO_TOOL_SPEC, generate_discs
 from tools.miranda.tools.get_tweets import (
     TWEETS_TOOL_SPEC,
     get_tweets,
 )
-from tools.miranda.tools.query_razor_edge import (
+from tools.miranda.tools.andy.tools.query_razor_edge import (
     TOOL_SPEC as QUERY_RAZOR_EDGE_TOOL_SPEC,
     query_razor_edge,
 )
-from tools.miranda.tools.wiki_do import DEFAULT_WIKI_DO_URL, WikiDo, create_wiki_do
+from tools.miranda.tools.wiki_do import (
+    DEFAULT_WIKI_DO_URL,
+    TOOL_SPEC as WIKI_DO_TOOL_SPEC,
+    WikiDo,
+    create_wiki_do,
+)
 
 
 logger = logging.getLogger(__name__)
 
 MIRANDA_KNOWLEDGE_DIR = Path(__file__).resolve().parent / "knowledge"
+MIRANDA_CONFIGURATION_FILE = Path(__file__).resolve().parent / "configurations" / "MIRANDA.md"
 MIRANDA_KNOWLEDGE_CHAR_LIMIT = 2000
 MIRANDA_KNOWLEDGE_FILE_LIMIT = 5
 MIRANDA_KNOWLEDGE_VALUE_LIMIT = 500
@@ -73,13 +80,29 @@ def _build_miranda_knowledge_context() -> str:
     return context[:MIRANDA_KNOWLEDGE_CHAR_LIMIT] + "..."
 
 
-def _build_system_prompt() -> str:
+def _load_miranda_configuration() -> str:
+    if not MIRANDA_CONFIGURATION_FILE.exists():
+        return ""
+    try:
+        return MIRANDA_CONFIGURATION_FILE.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        logger.warning(
+            "Skipping unreadable Miranda configuration %s: %s",
+            MIRANDA_CONFIGURATION_FILE,
+            error,
+        )
+        return ""
+
+
+def _build_guidance() -> str:
+    """Coco にも渡す Miranda の使い方 (MIRANDA.md は含めない)。"""
     base_prompt = (
         "Miranda is a DokuWiki-focused agent used by coco.py. "
         "Use action=get_page when the page name is known, action=list_pages to inspect "
         "available pages, action=search to find the best page name, and action=put_page "
-        "only when the user explicitly asks to write. Use query_razor_edge for read-only "
-        "SQL against razor_edge, then answer the user's question using the returned rows. "
+        "only when the user explicitly asks to write. Use andy for any question about the "
+        "razoredge database (sailing_ships, bottles, sports, hands, matrices, bumps, soms); "
+        "pass the user's question as-is and do not write SQL yourself. "
         "Summarize database results in concise natural language, normally in the user's "
         "language; do not return raw SQL, JSON, or database rows verbatim unless explicitly "
         "requested. Include relevant names and values. If the results are empty or "
@@ -93,6 +116,18 @@ def _build_system_prompt() -> str:
     if not knowledge_context:
         return base_prompt
     return f"{base_prompt} Local Miranda knowledge:\n{knowledge_context}"
+
+
+def _build_system_prompt(guidance: str) -> str:
+    """Miranda 自身の system prompt。MIRANDA.md は Miranda のツール名を含むので、ここでだけ使う。
+
+    Coco の prompt に入れると、Coco に渡していないツールを llama31 が呼ぼうとして
+    LocalAI が 500 を返す (実機で確認)。
+    """
+    configuration = _load_miranda_configuration()
+    if not configuration:
+        return guidance
+    return f"{configuration}\n\n{guidance}"
 
 
 def get_wiki_do() -> WikiDo:
@@ -138,54 +173,86 @@ def handle_wiki_do(args: dict):
 class MirandaAgent:
     name = "miranda"
     model = "llama31"
-    system_prompt = _build_system_prompt()
+    # guidance: Coco の prompt に入れる / system_prompt: Miranda 自身 (run_miranda) が使う
+    guidance = _build_guidance()
+    system_prompt = _build_system_prompt(guidance)
 
+    # Coco から見た Miranda (a tool for coco)。Miranda 自身のツールは MIRANDA_TOOL_LIST
     tool_spec = {
         "type": "function",
         "function": {
             "name": name,
             "description": (
-                "Alias of wiki_do for DokuWiki access. All page content uses DokuWiki markup, "
-                "not standard Markdown. If the page name is not known, call action=search first "
-                "and then call action=get_page for the best candidate. Use action=put_page only "
-                "when the user explicitly asks to write."
+                "Delegate a request to Miranda, an agent that handles Hideko (natural language "
+                "to SailingShip disc JSON), the Do DokuWiki, the razoredge database (via its "
+                "agent Andy), and razoredge.tweets (via get_tweets). Pass the user's request text as-is; Miranda "
+                "chooses and calls its own tools and returns an answer."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
+                    "request": {
                         "type": "string",
-                        "enum": ["get_page", "list_pages", "search", "put_page"],
+                        "description": "The user's request to Miranda, as-is.",
                     },
-                    "page": {"type": "string"},
-                    "keyword": {"type": "string"},
-                    "text": {
-                        "type": "string",
-                        "description": (
-                            "DokuWiki markup text to write. Do not use standard Markdown unless "
-                            "it is also valid DokuWiki syntax."
-                        ),
-                    },
-                    "summary": {"type": "string"},
                 },
-                "required": ["action"],
+                "required": ["request"],
             },
         },
     }
 
 
-MIRANDA_TOOL_LIST = [
-    MirandaAgent.tool_spec,
-    QUERY_RAZOR_EDGE_TOOL_SPEC,
+# 自分のツールを聞かれたときに呼ぶツール。聞かれたかどうかの判断は LLM、一覧の中身はコードが作る
+LIST_MIRANDA_TOOLS_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "list_miranda_tools",
+        "description": (
+            "Return the list of Miranda's tools and what each one does. Call this whenever "
+            "the user asks what tools, abilities, or responsibilities Miranda has, and answer "
+            "from the returned list. Do not call other tools to find this out."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+# Miranda 自身 (run_miranda の LLM) に渡すツール。query_razor_edge は Andy のツールなので入れない:
+# 入れると Miranda が Andy を通さずに SQL を自分で書いてしまう (実機で確認)
+MIRANDA_OWN_TOOL_LIST = [
+    WIKI_DO_TOOL_SPEC,
     TWEETS_TOOL_SPEC,
     HIDEKO_TOOL_SPEC,
+    ANDY_TOOL_SPEC,
+    LIST_MIRANDA_TOOLS_TOOL_SPEC,
 ]
+
+MIRANDA_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_OWN_TOOL_LIST}
+
+# Coco に見せる Miranda 配下のツール (Andy の query_razor_edge も含む)
+MIRANDA_TOOL_LIST = [*MIRANDA_OWN_TOOL_LIST, QUERY_RAZOR_EDGE_TOOL_SPEC]
 
 MIRANDA_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_TOOL_LIST}
 
+
+def list_miranda_tools() -> list[dict]:
+    """MIRANDA_OWN_TOOL_LIST から、ツール名と説明の一覧を作る (自分自身は除く)。"""
+    return [
+        {"name": tool["function"]["name"], "description": tool["function"]["description"]}
+        for tool in MIRANDA_OWN_TOOL_LIST
+        if tool is not LIST_MIRANDA_TOOLS_TOOL_SPEC
+    ]
+
+
+def format_miranda_tools(tools: list[dict]) -> str:
+    """list_miranda_tools の結果を、そのままユーザーに返せる箇条書きにする。"""
+    return "Miranda のツール:\n" + "\n".join(
+        f"- {tool['name']}: {tool['description']}" for tool in tools
+    )
+
+
 MIRANDA_TOOL_HANDLERS = {
+    "list_miranda_tools": lambda args: list_miranda_tools(),
     "wiki_do": lambda args: handle_wiki_do(args),
-    "miranda": lambda args: handle_wiki_do(args),
     "query_razor_edge": lambda args: query_razor_edge(args["query"]),
     "get_tweets": lambda args: get_tweets(
         page=args.get("page", 1),
@@ -194,4 +261,5 @@ MIRANDA_TOOL_HANDLERS = {
     ),
     # 文字列で返すと Coco が JSON 化するときに二重にエスケープされるので、配列のまま返す
     "hideko": lambda args: generate_discs(args["text"]),
+    "andy": lambda args: andy(args.get("question") or ""),
 }
