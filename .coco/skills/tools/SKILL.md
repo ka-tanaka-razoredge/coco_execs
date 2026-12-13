@@ -29,3 +29,15 @@ handler: tools
 - 存在しないツール名を指定したときは LLM を呼ばず、使えるツール名の一覧を返す
 - ツール名を指定しなかったとき (`/tools` だけ、または `/tools 今日の天気` のように依頼文だけ) も LLM を呼ばず、使い方と使えるツール名の一覧を返す
 - `/toolsx` のように `/tools` の直後が空白・`:`・行末でない入力は、このコマンドとして扱わない
+
+## Miranda 直属の agent を指定したとき (Routing)
+
+指定したツールがすべて Miranda 直属の agent (`hideko`, `andy`, `yukari`) のときは、Coco の LLM を挟まず、コードで担当を振り分ける (Anthropic "Building effective agents" の Routing。Workflow)。
+
+- 符帳: 依頼文の中でツール名の前に `#` を付ける (`#generate_discs`, `#query_razor_edge`, `#get_tweets`, `#wiki_do`)
+  - 例: `/tools yukari #get_tweets 大谷のツイートを探して`
+  - 例: `/tools andy, yukari #query_razor_edge sailing_ships の件数と、#wiki_do Do の手順ページ`
+- 符帳のツールを持つ agent が担当。照合するのは指定した agent のツールだけ
+- 複数の agent が当たったら、`/tools` に書いた順に呼ぶ。各 agent には依頼文をそのまま (`#` も付けたまま) 渡し、答えを「Andy: …」のように並べて返す
+- どの符帳もないとき (`#` のないツール名や「ツイート」のような自然な言い方だけのときも) は、指定した agent だけを持たせた Miranda の LLM に任せる
+- 各 agent のツールは `list_miranda_tools(agent)` の一覧と同じ (Hideko: `generate_discs`、Andy: `query_razor_edge`、Yukari: `get_tweets`, `wiki_do`)

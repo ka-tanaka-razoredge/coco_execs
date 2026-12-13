@@ -25,12 +25,14 @@ from memory_store import STORE_USAGE, parse_store_command, prepend_memory
 from tools.stable_diffusion import generate_image
 from llm_masking import Masker
 from tools.miranda.agent import (
+    MIRANDA_AGENT_NAMES,
+    MIRANDA_AGENT_REQUEST_ARGS,
     MIRANDA_TOOL_HANDLERS,
     MIRANDA_TOOL_LIST as MIRANDA_AGENT_TOOL_LIST,
     MIRANDA_OWN_TOOL_LIST,
-    MIRANDA_OWN_TOOL_NAMES,
     MIRANDA_TOOL_NAMES,
     MirandaAgent,
+    agents_marked_in_request,
     format_miranda_tools,
     list_miranda_tools,
 )
@@ -98,7 +100,7 @@ from tools.vendors.canva.agent import (
     MAX_CANVA_TOOL_STEPS,
 )
 from tools.shiki.tools.wiki_it import WikiIt
-from tools.miranda.tools.wiki_do import WikiDo, create_wiki_do, DEFAULT_WIKI_DO_URL
+from tools.miranda.tools.yukari.tools.wiki_do import WikiDo, create_wiki_do, DEFAULT_WIKI_DO_URL
 
 app = FastAPI()
 logger = logging.getLogger(__name__)
@@ -818,7 +820,7 @@ LLM_TOOL_LIST = [
           }
       }
   },
-  # wiki_do は Miranda のツールとして MIRANDA_AGENT_TOOL_LIST に入っている
+  # wiki_do と get_tweets は Yukari (Miranda の agent) のツールとして MIRANDA_AGENT_TOOL_LIST に入っている
   *MIRANDA_AGENT_TOOL_LIST,
   MirandaAgent.tool_spec,
   *SHIKI_TOOL_LIST,
@@ -1516,26 +1518,50 @@ def run_wiki_tool_react(messages: list[dict], initial_message: dict) -> tuple[st
 MAX_MIRANDA_STEPS = 5
 
 
-def run_miranda(request: str) -> dict:
-    """miranda ツール: Miranda に依頼を渡し、Miranda 自身のツールで ReAct を回して答えを返す。"""
+def run_miranda(request: str, agents: list[str] | None = None) -> dict:
+    """miranda ツール: Miranda に依頼を渡し、Miranda 自身のツールで ReAct を回して答えを返す。
+
+    agents を渡すと (/tools で agent を指定したが符帳が依頼文になかったとき)、
+    Miranda の LLM に渡すツールをその agent だけに絞る。
+    """
     if not request.strip():
         raise ValueError("request is required")
 
+    own_tools = MIRANDA_OWN_TOOL_LIST
+    system_prompt = MirandaAgent.system_prompt
+    if agents is not None:
+        own_tools = [tool for tool in MIRANDA_OWN_TOOL_LIST if tool["function"]["name"] in agents]
+        # MIRANDA.md はほかのツールにも触れているので、渡していないツールを呼ばないように念を押す
+        system_prompt = (
+            f"{system_prompt}\n\n"
+            f"For this request, use only these tool(s): {', '.join(agents)}."
+        )
+    own_tool_names = {tool["function"]["name"] for tool in own_tools}
+
     messages = [
-        {"role": "system", "content": MirandaAgent.system_prompt},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": request},
     ]
     message, llm_error = extract_assistant_message(
-        call_llm(messages, tools=MIRANDA_OWN_TOOL_LIST)
+        call_llm(messages, tools=own_tools)
     )
     if llm_error is not None:
         return {"tool_name": "miranda", "error": llm_error}
 
     tool_calls = message.get("tool_calls") or []
     if tool_calls and tool_calls[0]["function"]["name"] == "list_miranda_tools":
-        # 一覧はコードが作るので、LLM に書き直させずにそのまま返す (呼び出しを 1 回減らす)
-        tools = list_miranda_tools()
-        return {"answer": format_miranda_tools(tools), "tool_results": [tools]}
+        # 一覧はコードが作るので、LLM に書き直させずにそのまま返す (呼び出しを 1 回減らす)。
+        # agent に andy / yukari が来たら、その agent のツールを返す
+        try:
+            args = json.loads(tool_calls[0]["function"].get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        agent = args.get("agent") if isinstance(args, dict) else None
+        try:
+            tools = list_miranda_tools(agent)
+        except ValueError as error:
+            return {"tool_name": "miranda", "error": str(error)}
+        return {"answer": format_miranda_tools(tools, agent), "tool_results": [tools]}
     if tool_calls and tool_calls[0]["function"]["name"] == "andy":
         # Andy は自分で答えを書くので、Miranda の LLM にまとめ直させない (実機で毎回 13〜15s かかっていた)
         try:
@@ -1551,12 +1577,21 @@ def run_miranda(request: str) -> dict:
             "rows": result.get("rows"),
             "tool_results": [result],
         }
+    if tool_calls and tool_calls[0]["function"]["name"] == "yukari":
+        # Yukari も自分で答えを書くので、Andy と同じく Miranda の LLM にまとめ直させない
+        try:
+            args = json.loads(tool_calls[0]["function"].get("arguments") or "{}")
+        except ValueError:
+            args = {}
+        result = execute_tool("yukari", args if isinstance(args, dict) else {})
+        answer = result.get("answer") or result.get("error") or ""
+        return {"answer": answer, "tool_results": [result]}
 
     answer, results = run_tool_react(
         messages,
         message,
-        allowed_tool_names=MIRANDA_OWN_TOOL_NAMES,
-        allowed_tools=MIRANDA_OWN_TOOL_LIST,
+        allowed_tool_names=own_tool_names,
+        allowed_tools=own_tools,
         max_steps=MAX_MIRANDA_STEPS,
     )
     return {"answer": answer, "tool_results": results}
@@ -2151,6 +2186,43 @@ def _tools_response(names: list[str], answer: str, results: list, last_tool: str
     }
 
 
+def _agent_answer_text(result) -> str:
+    """agent の結果から答えの文字列を取る。Hideko は disc の配列 (または disc 1つ) を返すので JSON にする。"""
+    if isinstance(result, dict) and ("answer" in result or "error" in result):
+        return result.get("answer") or result.get("error") or ""
+    return json.dumps(result, ensure_ascii=False)
+
+
+def run_miranda_agents(agents: list[str], user_input: str) -> dict:
+    """`/tools <Miranda 直属の agent>... <依頼文>` の Routing (Workflow)。
+
+    - 依頼文に符帳 `#ツール名` がある agent を、/tools に書いた順に呼ぶ。依頼文はそのまま渡す
+    - どの agent の符帳もなければ (「ツイート」のような自然な言い方だけのときも)、
+      指定された agent だけを持たせた Miranda の LLM に任せる
+    """
+    marked = agents_marked_in_request(agents, user_input)
+    if not marked:
+        try:
+            result = run_miranda(user_input, agents=agents)
+        except ValueError as error:
+            # 渡していないツールを LLM が呼んだときなど
+            result = {"tool_name": "miranda", "error": str(error)}
+        answer = result.get("answer") or result.get("error") or ""
+        return _tools_response(agents, answer, [result], "miranda")
+
+    results = []
+    for agent in marked:
+        results.append(execute_tool(agent, {MIRANDA_AGENT_REQUEST_ARGS[agent]: user_input}))
+    if len(marked) == 1:
+        answer = _agent_answer_text(results[0])
+    else:
+        answer = "\n\n".join(
+            f"{agent.capitalize()}:\n{_agent_answer_text(result)}"
+            for agent, result in zip(marked, results)
+        )
+    return _tools_response(agents, answer, results, marked[-1])
+
+
 def run_tools_skill(query: str) -> dict | None:
     """/tools コマンド: 指定したツールだけを LLM に渡して使わせる。"""
     parsed = parse_tools_command(query)
@@ -2187,6 +2259,8 @@ def run_tools_skill(query: str) -> dict | None:
         result = execute_tool("miranda", {"request": user_input})
         answer = result.get("answer") or result.get("error") or ""
         return _tools_response(names, answer, [result], "miranda")
+    if set(names) <= MIRANDA_AGENT_NAMES:
+        return run_miranda_agents(names, user_input)
 
     selected = [available[name] for name in names]
     tool_names = ", ".join(names)

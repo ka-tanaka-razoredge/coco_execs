@@ -11,7 +11,7 @@
   - 例: `Fetch data that is { name: 山田 太郎 } from sailing_ships` → `{"query": "SELECT * FROM sailing_ships WHERE name = '山田 太郎' LIMIT 100"}`
 - 件数が多くなりそうなときは `LIMIT` を付ける(特に指定がなければ 100)。
 - deprecated のテーブル(clusters, dacs, oil_fields_rigs)は、ユーザーが名前を挙げたときだけ使う。
-- 担当外のテーブル(tweets, tweets_relation)は、ユーザーが名前を挙げても使わない。
+- 担当外のテーブル(tweets, tweet_relations)は、ユーザーが名前を挙げても使わない。
 
 ## 答えるとき
 - 返ってきた行だけを根拠に、ユーザーの言語で簡潔に答える。名前や値は具体的に書く。
@@ -29,4 +29,4 @@
 
 deprecated: clusters, dacs, oil_fields_rigs
 
-担当外: tweets, tweets_relation
+担当外: tweets, tweet_relations

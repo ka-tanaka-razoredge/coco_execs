@@ -17,20 +17,26 @@ coco.py から呼ばれる、Hideko・DokuWiki(Do)・Database razoredge との n
 
 | ツール | 対象 |
 | --- | --- |
-| `wiki_do` | DokuWiki(Do) |
 | `query_razor_edge` | Database razoredge(read-only SQL)。Andy のツール(`andy/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
-| `get_tweets` | Database razoredge.tweets |
 | `hideko` | Hideko(自然言語 → SailingShip JSON) |
+| `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
 | `andy` | Andy(自然言語の質問 → read-only SQL → 結果から回答)。Database razoredge の担当 |
+| `yukari` | Yukari(依頼 → `get_tweets` / `wiki_do` を呼ぶ → 結果から回答)。tweets と DokuWiki(Do)の担当 |
+| `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
+| `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
+
+## /tools による Routing
+
+`/tools hideko, andy, yukari <依頼文>` のように直属の agent を指定すると、依頼文の符帳 `#ツール名` で担当をコードが決める(Workflow の Routing)。当たった agent は `/tools` に書いた順に呼び、符帳がなければ指定した agent だけを持たせた Miranda の LLM に任せる。詳細は `.coco/skills/tools/SKILL.md`。
 
 ## Database razoredge の担当の分け方
 
-Database razoredge のうち、`tweets` と `tweets_relation` は特殊なテーブルで、Andy の担当ではない。今後追加する予定のエージェント Yukari の担当とする。
+Database razoredge のうち、`tweets` と `tweet_relations` は特殊なテーブルで、Andy の担当ではない。
 
-- Andy: `tweets` と `tweets_relation` を除く Database razoredge
-- Yukari(未実装): `tweets` と `tweets_relation`。`get_tweets` も Yukari に移す想定
+- Andy: `tweets` と `tweet_relations` を除く Database razoredge
+- Yukari: `tweets` と `tweet_relations`(`get_tweets` 経由。依頼文に tweet という語があるときだけ呼ぶ)
 
-Andy のプロンプト(`tools/andy/configurations/ANDY.md`)には、この2テーブルを「担当外」として書いてある(Yukari の名前は出さない)。`configurations/MIRANDA.md` の `get_tweets` の行は、Yukari を実装するときにまとめて書き換える。
+Andy のプロンプト(`tools/andy/configurations/ANDY.md`)には、この2テーブルを「担当外」として書いてある(Yukari の名前は出さない)。
 
 ## 構想
 

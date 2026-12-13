@@ -38,8 +38,8 @@ def test_list_miranda_tools_is_answered_by_code_without_second_llm_call(monkeypa
 
     assert len(calls) == 1
     names = [tool["name"] for tool in result["tool_results"][0]]
-    assert names == ["wiki_do", "get_tweets", "hideko", "andy"]
-    assert result["answer"].startswith("Miranda のツール:\n- wiki_do: ")
+    assert names == ["hideko", "andy", "yukari"]
+    assert result["answer"].startswith("Miranda のツール:\n- hideko: ")
     for name in names:
         assert f"- {name}: " in result["answer"]
 
@@ -107,3 +107,30 @@ def test_andy_answer_is_returned_without_another_miranda_llm_call(monkeypatch):
     assert result["answer"] == "仰木 彬 は 1 件です"
     assert result["query"] == "SELECT 1"
     assert result["rows"] == {"results": [{"id": 821}]}
+
+
+def test_list_miranda_tools_lists_yukari_tools_when_asked(monkeypatch):
+    calls = []
+
+    def fake_call_llm(messages, tools=None):
+        calls.append(messages)
+        return tool_call_message("list_miranda_tools", {"agent": "yukari"})
+
+    monkeypatch.setattr(coco, "call_llm", fake_call_llm)
+
+    result = coco.run_miranda("list yukari's tools")
+
+    assert len(calls) == 1
+    names = [tool["name"] for tool in result["tool_results"][0]]
+    assert names == ["get_tweets", "wiki_do"]
+    assert result["answer"].startswith("Yukari のツール:\n- get_tweets: ")
+
+
+def test_list_miranda_tools_rejects_unknown_agent(monkeypatch):
+    monkeypatch.setattr(
+        coco, "call_llm", lambda messages, tools=None: tool_call_message("list_miranda_tools", {"agent": "bob"})
+    )
+
+    result = coco.run_miranda("list bob's tools")
+
+    assert "agent must be one of" in result["error"]

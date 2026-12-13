@@ -6,7 +6,7 @@ from xmlrpc.client import DateTime
 
 import coco
 from tools.miranda.agent import MirandaAgent
-from tools.miranda.tools.get_tweets import DEFAULT_TWEETS_URL, get_tweets
+from tools.miranda.tools.yukari.tools.get_tweets import DEFAULT_TWEETS_URL, get_tweets
 from tools.miranda.tools.andy.tools.query_razor_edge import (
     DEFAULT_ANDY_USERS_INDEX_URL,
     DEFAULT_GOLD_LOGIN_URL,

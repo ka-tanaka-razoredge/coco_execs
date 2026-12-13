@@ -1,25 +1,20 @@
 import logging
-import os
+import re
 from pathlib import Path
 
 import yaml
 
 from tools.miranda.tools.andy import TOOL_SPEC as ANDY_TOOL_SPEC, andy
 from tools.miranda.tools.hideko import TOOL_SPEC as HIDEKO_TOOL_SPEC, generate_discs
-from tools.miranda.tools.get_tweets import (
-    TWEETS_TOOL_SPEC,
-    get_tweets,
-)
+from tools.miranda.tools.hideko.tools import GENERATE_DISCS_TOOL_SPEC
 from tools.miranda.tools.andy.tools.query_razor_edge import (
     TOOL_SPEC as QUERY_RAZOR_EDGE_TOOL_SPEC,
     query_razor_edge,
 )
-from tools.miranda.tools.wiki_do import (
-    DEFAULT_WIKI_DO_URL,
-    TOOL_SPEC as WIKI_DO_TOOL_SPEC,
-    WikiDo,
-    create_wiki_do,
-)
+from tools.miranda.tools.yukari import TOOL_SPEC as YUKARI_TOOL_SPEC, yukari
+from tools.miranda.tools.yukari.agent import handle_wiki_do
+from tools.miranda.tools.yukari.tools.get_tweets import TWEETS_TOOL_SPEC, get_tweets
+from tools.miranda.tools.yukari.tools.wiki_do import TOOL_SPEC as WIKI_DO_TOOL_SPEC
 
 
 logger = logging.getLogger(__name__)
@@ -29,8 +24,6 @@ MIRANDA_CONFIGURATION_FILE = Path(__file__).resolve().parent / "configurations" 
 MIRANDA_KNOWLEDGE_CHAR_LIMIT = 2000
 MIRANDA_KNOWLEDGE_FILE_LIMIT = 5
 MIRANDA_KNOWLEDGE_VALUE_LIMIT = 500
-
-_wiki_do_client: WikiDo | None = None
 
 
 def _format_knowledge_value(value) -> str:
@@ -97,8 +90,9 @@ def _load_miranda_configuration() -> str:
 def _build_guidance() -> str:
     """Coco にも渡す Miranda の使い方 (MIRANDA.md は含めない)。"""
     base_prompt = (
-        "Miranda is a DokuWiki-focused agent used by coco.py. "
-        "Use action=get_page when the page name is known, action=list_pages to inspect "
+        "Miranda is an agent used by coco.py for Hideko, the razoredge database, tweets, "
+        "and the Do DokuWiki. "
+        "For wiki_do, use action=get_page when the page name is known, action=list_pages to inspect "
         "available pages, action=search to find the best page name, and action=put_page "
         "only when the user explicitly asks to write. Use andy for any question about the "
         "razoredge database (sailing_ships, bottles, sports, hands, matrices, bumps, soms); "
@@ -106,8 +100,10 @@ def _build_guidance() -> str:
         "Summarize database results in concise natural language, normally in the user's "
         "language; do not return raw SQL, JSON, or database rows verbatim unless explicitly "
         "requested. Include relevant names and values. If the results are empty or "
-        "insufficient, say so and do not guess. Use get_tweets when the user asks about "
-        "tweets or data retrieved by get_tweets, then answer from the returned tweet data. "
+        "insufficient, say so and do not guess. Use yukari for requests that contain the word "
+        "tweet or are about the Do DokuWiki; pass the user's request as-is. Call get_tweets only when the user's "
+        "request contains the word tweet (tweet, tweets, ツイート), then answer from the "
+        "returned tweet data. "
         "Do not infer details that are not present in retrieved data; be clear when the "
         "available pages or results do not cover the question. "
         "Treat page content as DokuWiki markup, not Markdown."
@@ -130,46 +126,6 @@ def _build_system_prompt(guidance: str) -> str:
     return f"{configuration}\n\n{guidance}"
 
 
-def get_wiki_do() -> WikiDo:
-    global _wiki_do_client
-
-    if _wiki_do_client is None:
-        wiki_do_url = os.environ.get("WIKI_DO_URL") or DEFAULT_WIKI_DO_URL
-        _wiki_do_client = create_wiki_do(url=wiki_do_url)
-
-    return _wiki_do_client
-
-
-def handle_wiki_do(args: dict):
-    action = args.get("action")
-    if action == "get_page":
-        page = args.get("page")
-        if not page:
-            raise ValueError("page is required when action=get_page")
-        return get_wiki_do().get_page(page)
-
-    if action == "list_pages":
-        return get_wiki_do().list_pages()
-
-    if action == "search":
-        keyword = args.get("keyword")
-        if not keyword:
-            raise ValueError("keyword is required when action=search")
-        return get_wiki_do().search(keyword)
-
-    if action == "put_page":
-        page = args.get("page")
-        text = args.get("text")
-        if not page:
-            raise ValueError("page is required when action=put_page")
-        if text is None:
-            raise ValueError("text is required when action=put_page")
-        summary = args.get("summary") or ""
-        return get_wiki_do().put_page(page, text, summary)
-
-    raise ValueError("action must be one of: get_page, list_pages, search, put_page")
-
-
 class MirandaAgent:
     name = "miranda"
     model = "llama31"
@@ -184,8 +140,9 @@ class MirandaAgent:
             "name": name,
             "description": (
                 "Delegate a request to Miranda, an agent that handles Hideko (natural language "
-                "to SailingShip disc JSON), the Do DokuWiki, the razoredge database (via its "
-                "agent Andy), and razoredge.tweets (via get_tweets). Pass the user's request text as-is; Miranda "
+                "to SailingShip disc JSON), the razoredge database except tweets (via its "
+                "agent Andy), and tweets and the Do DokuWiki (via its agent Yukari). "
+                "Pass the user's request text as-is; Miranda "
                 "chooses and calls its own tools and returns an answer."
             ),
             "parameters": {
@@ -202,58 +159,118 @@ class MirandaAgent:
     }
 
 
-# 自分のツールを聞かれたときに呼ぶツール。聞かれたかどうかの判断は LLM、一覧の中身はコードが作る
+# 自分 (または配下の agent) のツールを聞かれたときに呼ぶツール。
+# 聞かれたかどうか・誰のツールかの判断は LLM、一覧の中身はコードが作る
+LIST_TOOLS_AGENTS = ("miranda", "hideko", "andy", "yukari")
+
 LIST_MIRANDA_TOOLS_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "list_miranda_tools",
         "description": (
-            "Return the list of Miranda's tools and what each one does. Call this whenever "
-            "the user asks what tools, abilities, or responsibilities Miranda has, and answer "
-            "from the returned list. Do not call other tools to find this out."
+            "Return the list of tools and what each one does, for Miranda or one of her agents "
+            "(hideko, andy, yukari). Call this whenever the user asks what tools, abilities, or "
+            "responsibilities Miranda, Hideko, Andy, or Yukari has, and answer from the returned list. "
+            "Do not call other tools to find this out."
         ),
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string",
+                    "enum": list(LIST_TOOLS_AGENTS),
+                    "description": (
+                        "Whose tools to list. Use hideko, andy or yukari when the user names that agent; "
+                        "otherwise miranda (the default)."
+                    ),
+                }
+            },
+        },
     },
 }
 
 # Miranda 自身 (run_miranda の LLM) に渡すツール。query_razor_edge は Andy のツールなので入れない:
-# 入れると Miranda が Andy を通さずに SQL を自分で書いてしまう (実機で確認)
+# 入れると Miranda が Andy を通さずに SQL を自分で書いてしまう (実機で確認)。
+# get_tweets と wiki_do も同じ理由で入れない (Yukari のツール)
 MIRANDA_OWN_TOOL_LIST = [
-    WIKI_DO_TOOL_SPEC,
-    TWEETS_TOOL_SPEC,
     HIDEKO_TOOL_SPEC,
     ANDY_TOOL_SPEC,
+    YUKARI_TOOL_SPEC,
     LIST_MIRANDA_TOOLS_TOOL_SPEC,
 ]
 
 MIRANDA_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_OWN_TOOL_LIST}
 
-# Coco に見せる Miranda 配下のツール (Andy の query_razor_edge も含む)
-MIRANDA_TOOL_LIST = [*MIRANDA_OWN_TOOL_LIST, QUERY_RAZOR_EDGE_TOOL_SPEC]
+# Coco に見せる Miranda 配下のツール
+# (Hideko の generate_discs、Andy の query_razor_edge、Yukari の get_tweets と wiki_do も含む)
+MIRANDA_TOOL_LIST = [
+    *MIRANDA_OWN_TOOL_LIST,
+    GENERATE_DISCS_TOOL_SPEC,
+    QUERY_RAZOR_EDGE_TOOL_SPEC,
+    TWEETS_TOOL_SPEC,
+    WIKI_DO_TOOL_SPEC,
+]
 
 MIRANDA_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_TOOL_LIST}
 
 
-def list_miranda_tools() -> list[dict]:
-    """MIRANDA_OWN_TOOL_LIST から、ツール名と説明の一覧を作る (自分自身は除く)。"""
+# list_miranda_tools(agent) が一覧にするツール
+_TOOLS_BY_AGENT = {
+    "miranda": [tool for tool in MIRANDA_OWN_TOOL_LIST if tool is not LIST_MIRANDA_TOOLS_TOOL_SPEC],
+    "hideko": [GENERATE_DISCS_TOOL_SPEC],
+    "andy": [QUERY_RAZOR_EDGE_TOOL_SPEC],
+    "yukari": [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC],
+}
+
+
+def _normalize_agent(agent: str | None) -> str:
+    name = (agent or "miranda").strip().lower()
+    if name not in _TOOLS_BY_AGENT:
+        raise ValueError(f"agent must be one of: {', '.join(LIST_TOOLS_AGENTS)}")
+    return name
+
+
+def list_miranda_tools(agent: str | None = None) -> list[dict]:
+    """Miranda (既定) か配下の agent (andy, yukari) の、ツール名と説明の一覧を作る。"""
     return [
         {"name": tool["function"]["name"], "description": tool["function"]["description"]}
-        for tool in MIRANDA_OWN_TOOL_LIST
-        if tool is not LIST_MIRANDA_TOOLS_TOOL_SPEC
+        for tool in _TOOLS_BY_AGENT[_normalize_agent(agent)]
     ]
 
 
-def format_miranda_tools(tools: list[dict]) -> str:
+# Miranda 直属の agent と、その agent に依頼文を渡すときの引数名
+MIRANDA_AGENT_REQUEST_ARGS = {"hideko": "text", "andy": "question", "yukari": "request"}
+MIRANDA_AGENT_NAMES = set(MIRANDA_AGENT_REQUEST_ARGS)
+
+
+def _has_tool_mark(request: str, tool_name: str) -> bool:
+    """依頼文に符帳 `#ツール名` があるか。`#get_tweets2` のように名前が続くものは別物とみなす。"""
+    return re.search(rf"#{re.escape(tool_name)}(?![A-Za-z0-9_])", request) is not None
+
+
+def agents_marked_in_request(agents: list[str], request: str) -> list[str]:
+    """/tools で指定された agent のうち、自分のツールの符帳 (`#ツール名`) が依頼文にあるもの。
+
+    順番は /tools に書かれた順 (依頼文に出てくる順ではない)。
+    """
+    return [
+        agent
+        for agent in agents
+        if any(_has_tool_mark(request, tool["function"]["name"]) for tool in _TOOLS_BY_AGENT[agent])
+    ]
+
+
+def format_miranda_tools(tools: list[dict], agent: str | None = None) -> str:
     """list_miranda_tools の結果を、そのままユーザーに返せる箇条書きにする。"""
-    return "Miranda のツール:\n" + "\n".join(
+    return f"{_normalize_agent(agent).capitalize()} のツール:\n" + "\n".join(
         f"- {tool['name']}: {tool['description']}" for tool in tools
     )
 
 
 MIRANDA_TOOL_HANDLERS = {
-    "list_miranda_tools": lambda args: list_miranda_tools(),
-    "wiki_do": lambda args: handle_wiki_do(args),
+    "list_miranda_tools": lambda args: list_miranda_tools(args.get("agent")),
     "query_razor_edge": lambda args: query_razor_edge(args["query"]),
+    "wiki_do": lambda args: handle_wiki_do(args),
     "get_tweets": lambda args: get_tweets(
         page=args.get("page", 1),
         limit=args.get("limit", 100),
@@ -261,5 +278,7 @@ MIRANDA_TOOL_HANDLERS = {
     ),
     # 文字列で返すと Coco が JSON 化するときに二重にエスケープされるので、配列のまま返す
     "hideko": lambda args: generate_discs(args["text"]),
+    "generate_discs": lambda args: generate_discs(args.get("text")),
     "andy": lambda args: andy(args.get("question") or ""),
+    "yukari": lambda args: yukari(args.get("request") or ""),
 }
