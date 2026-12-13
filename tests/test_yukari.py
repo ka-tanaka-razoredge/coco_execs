@@ -13,8 +13,8 @@ from tools.miranda.tools.yukari import agent as yukari
 def test_registered_as_miranda_tool():
     names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
     for name in ("yukari", "get_tweets", "wiki_do"):
-        assert names.count(name) == 1
-        assert name in miranda.MIRANDA_TOOL_NAMES
+        # Coco の LLM には見せない (Coco は miranda に依頼するだけ)
+        assert name not in names
         assert name in miranda.MIRANDA_TOOL_HANDLERS
     # Miranda 自身の LLM には Yukari だけを渡し、Yukari のツールは渡さない
     assert "yukari" in miranda.MIRANDA_OWN_TOOL_NAMES

@@ -24,7 +24,7 @@ def fake_agents(monkeypatch, calls):
 def test_hideko_has_its_own_tool():
     names = [tool["name"] for tool in miranda.list_miranda_tools("hideko")]
     assert names == ["generate_discs"]
-    assert "generate_discs" in miranda.MIRANDA_TOOL_NAMES  # Coco には見せる
+    assert "generate_discs" not in [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]  # Coco には見せない
     assert "generate_discs" not in miranda.MIRANDA_OWN_TOOL_NAMES  # Miranda の LLM には渡さない
     assert "generate_discs" in coco.TOOL_HANDLERS
 

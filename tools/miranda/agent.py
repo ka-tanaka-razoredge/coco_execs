@@ -88,42 +88,42 @@ def _load_miranda_configuration() -> str:
 
 
 def _build_guidance() -> str:
-    """Coco にも渡す Miranda の使い方 (MIRANDA.md は含めない)。"""
-    base_prompt = (
-        "Miranda is an agent used by coco.py for Hideko, the razoredge database, tweets, "
-        "and the Do DokuWiki. "
-        "For wiki_do, use action=get_page when the page name is known, action=list_pages to inspect "
-        "available pages, action=search to find the best page name, and action=put_page "
-        "only when the user explicitly asks to write. Use andy for any question about the "
-        "razoredge database (sailing_ships, bottles, sports, hands, matrices, bumps, soms); "
-        "pass the user's question as-is and do not write SQL yourself. "
-        "Summarize database results in concise natural language, normally in the user's "
-        "language; do not return raw SQL, JSON, or database rows verbatim unless explicitly "
-        "requested. Include relevant names and values. If the results are empty or "
-        "insufficient, say so and do not guess. Use yukari for requests that contain the word "
-        "tweet or are about the Do DokuWiki; pass the user's request as-is. Call get_tweets only when the user's "
-        "request contains the word tweet (tweet, tweets, ツイート), then answer from the "
-        "returned tweet data. "
-        "Do not infer details that are not present in retrieved data; be clear when the "
-        "available pages or results do not cover the question. "
-        "Treat page content as DokuWiki markup, not Markdown."
-    )
-    knowledge_context = _build_miranda_knowledge_context()
-    if not knowledge_context:
-        return base_prompt
-    return f"{base_prompt} Local Miranda knowledge:\n{knowledge_context}"
+    """Coco の prompt に入れる Miranda の使い方。
 
-
-def _build_system_prompt(guidance: str) -> str:
-    """Miranda 自身の system prompt。MIRANDA.md は Miranda のツール名を含むので、ここでだけ使う。
-
-    Coco の prompt に入れると、Coco に渡していないツールを llama31 が呼ぼうとして
-    LocalAI が 500 を返す (実機で確認)。
+    Coco が持つのは miranda ツールだけなので、Miranda 配下の agent やツールの名前は書かない。
+    書くと、Coco に渡していないツールを llama31 が呼ぼうとして LocalAI が 500 を返す (実機で確認)。
     """
-    configuration = _load_miranda_configuration()
-    if not configuration:
-        return guidance
-    return f"{configuration}\n\n{guidance}"
+    return (
+        "Use the miranda tool for requests about Hideko (natural language to SailingShip disc JSON), "
+        "the razoredge database (sailing_ships, bottles, sports, hands, matrices, bumps, soms), "
+        "tweets, and the Do DokuWiki. Pass the user's request as-is in request; Miranda answers it."
+    )
+
+
+# Miranda 自身の答え方。Miranda が持つのは hideko / andy / yukari / list_miranda_tools だけなので、
+# それ以外のツール名 (get_tweets, wiki_do, query_razor_edge) は書かない
+MIRANDA_ANSWER_RULES = (
+    "Use andy for any question about the razoredge database (sailing_ships, bottles, sports, hands, "
+    "matrices, bumps, soms); pass the user's question as-is and do not write SQL yourself. "
+    "Use yukari for requests that contain the word tweet (tweet, tweets, ツイート) or are about "
+    "the Do DokuWiki; pass the user's request as-is. "
+    "Summarize database results in concise natural language, normally in the user's "
+    "language; do not return raw SQL, JSON, or database rows verbatim unless explicitly "
+    "requested. Include relevant names and values. If the results are empty or "
+    "insufficient, say so and do not guess. "
+    "Do not infer details that are not present in retrieved data; be clear when the "
+    "available pages or results do not cover the question. "
+    "Treat page content as DokuWiki markup, not Markdown."
+)
+
+
+def _build_system_prompt() -> str:
+    """Miranda 自身 (run_miranda) の system prompt: MIRANDA.md + 答え方 + Miranda の knowledge。"""
+    parts = [_load_miranda_configuration(), MIRANDA_ANSWER_RULES]
+    knowledge_context = _build_miranda_knowledge_context()
+    if knowledge_context:
+        parts.append(f"Local Miranda knowledge:\n{knowledge_context}")
+    return "\n\n".join(part for part in parts if part)
 
 
 class MirandaAgent:
@@ -131,9 +131,10 @@ class MirandaAgent:
     model = "llama31"
     # guidance: Coco の prompt に入れる / system_prompt: Miranda 自身 (run_miranda) が使う
     guidance = _build_guidance()
-    system_prompt = _build_system_prompt(guidance)
+    system_prompt = _build_system_prompt()
 
-    # Coco から見た Miranda (a tool for coco)。Miranda 自身のツールは MIRANDA_TOOL_LIST
+    # Coco から見た Miranda (a tool for coco)。Coco の LLM が持つ Miranda 関係のツールはこれだけ。
+    # Miranda 自身のツールは MIRANDA_OWN_TOOL_LIST
     tool_spec = {
         "type": "function",
         "function": {
@@ -189,34 +190,32 @@ LIST_MIRANDA_TOOLS_TOOL_SPEC = {
     },
 }
 
+# Miranda 直属の agent (Hideko, Andy, Yukari) のツール定義。
+# Coco の LLM には見せない (Coco は miranda ツールだけを持つ)。/tools で agent を指定したときに使う
+MIRANDA_AGENT_TOOL_LIST = [
+    HIDEKO_TOOL_SPEC,
+    ANDY_TOOL_SPEC,
+    YUKARI_TOOL_SPEC,
+]
+
 # Miranda 自身 (run_miranda の LLM) に渡すツール。query_razor_edge は Andy のツールなので入れない:
 # 入れると Miranda が Andy を通さずに SQL を自分で書いてしまう (実機で確認)。
 # get_tweets と wiki_do も同じ理由で入れない (Yukari のツール)
 MIRANDA_OWN_TOOL_LIST = [
-    HIDEKO_TOOL_SPEC,
-    ANDY_TOOL_SPEC,
-    YUKARI_TOOL_SPEC,
+    *MIRANDA_AGENT_TOOL_LIST,
     LIST_MIRANDA_TOOLS_TOOL_SPEC,
 ]
 
 MIRANDA_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_OWN_TOOL_LIST}
 
-# Coco に見せる Miranda 配下のツール
-# (Hideko の generate_discs、Andy の query_razor_edge、Yukari の get_tweets と wiki_do も含む)
-MIRANDA_TOOL_LIST = [
-    *MIRANDA_OWN_TOOL_LIST,
-    GENERATE_DISCS_TOOL_SPEC,
-    QUERY_RAZOR_EDGE_TOOL_SPEC,
-    TWEETS_TOOL_SPEC,
-    WIKI_DO_TOOL_SPEC,
-]
-
-MIRANDA_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_TOOL_LIST}
+# 自分で答えを書く agent。Miranda の LLM にまとめ直させず、答えをそのまま返す
+# (実機で毎回 13〜15s かかっていた)。Hideko は disc の JSON を返すので入れない
+MIRANDA_ANSWERING_AGENTS = {"andy", "yukari"}
 
 
 # list_miranda_tools(agent) が一覧にするツール
 _TOOLS_BY_AGENT = {
-    "miranda": [tool for tool in MIRANDA_OWN_TOOL_LIST if tool is not LIST_MIRANDA_TOOLS_TOOL_SPEC],
+    "miranda": list(MIRANDA_AGENT_TOOL_LIST),
     "hideko": [GENERATE_DISCS_TOOL_SPEC],
     "andy": [QUERY_RAZOR_EDGE_TOOL_SPEC],
     "yukari": [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC],

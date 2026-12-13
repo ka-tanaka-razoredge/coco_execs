@@ -7,10 +7,12 @@ from xmlrpc.client import DateTime
 import coco
 from tools.miranda.agent import MirandaAgent
 from tools.miranda.tools.yukari.tools.get_tweets import DEFAULT_TWEETS_URL, get_tweets
+from tools.miranda.tools.yukari.tools.wiki_do import TOOL_SPEC as WIKI_DO_TOOL_SPEC
 from tools.miranda.tools.andy.tools.query_razor_edge import (
     DEFAULT_ANDY_USERS_INDEX_URL,
     DEFAULT_GOLD_LOGIN_URL,
     DEFAULT_RAZOR_EDGE_QUERY_URL,
+    TOOL_SPEC as QUERY_RAZOR_EDGE_TOOL_SPEC,
     query_razor_edge,
 )
 
@@ -23,17 +25,29 @@ class MirandaPromptTests(unittest.TestCase):
         self.assertIn("do not return raw SQL, JSON, or database rows verbatim", prompt)
         self.assertIn("If the results are empty or insufficient, say so and do not guess", prompt)
 
-    def test_razor_edge_tool_is_registered_once_with_answer_guidance(self) -> None:
-        matching_tools = [
-            tool for tool in coco.LLM_TOOL_LIST
-            if tool["function"]["name"] == "query_razor_edge"
-        ]
+    def test_razor_edge_tool_has_answer_guidance_and_is_hidden_from_coco(self) -> None:
+        names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
 
-        self.assertEqual(len(matching_tools), 1)
+        # Andy のツールなので Coco の LLM には見せない
+        self.assertNotIn("query_razor_edge", names)
         self.assertIn(
             "Use the returned data to answer the user's question",
-            matching_tools[0]["function"]["description"],
+            QUERY_RAZOR_EDGE_TOOL_SPEC["function"]["description"],
         )
+
+    def test_coco_sees_only_miranda_and_not_her_agents_or_their_tools(self) -> None:
+        names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
+        hidden = {
+            "hideko", "andy", "yukari", "list_miranda_tools",
+            "generate_discs", "query_razor_edge", "get_tweets", "wiki_do",
+        }
+
+        self.assertEqual(names.count("miranda"), 1)
+        self.assertEqual(hidden & set(names), set())
+        # Coco の prompt にも Miranda 配下のツール名を書かない (書くと llama31 が呼ぼうとして 500 になる)
+        for name in ("andy", "yukari", "get_tweets", "wiki_do", "query_razor_edge"):
+            self.assertNotIn(name, MirandaAgent.guidance)
+        self.assertIn("miranda", MirandaAgent.guidance)
 
 
 class MirandaTweetsTests(unittest.TestCase):
@@ -64,7 +78,7 @@ class MirandaTweetsTests(unittest.TestCase):
         ):
             result = coco.execute_tool("get_tweets", {})
 
-        self.assertIn("get_tweets", coco.MIRANDA_TOOL_NAMES)
+        self.assertIn("get_tweets", coco.TOOL_HANDLERS)
         self.assertEqual(result, {"tweets": [{"id": 1}]})
         post.assert_called_once_with(
             "https://razor-edge.net:3110/auth/login",
@@ -144,34 +158,40 @@ class MirandaTweetsTests(unittest.TestCase):
 
         post.assert_not_called()
 
-    def test_get_tweets_result_is_available_for_follow_up_questions(self) -> None:
-        tweet_data = {"tweets": [{"id": 1, "text": "Miranda can answer this tweet question."}]}
-        tool_call = {
-            "id": "call-1",
-            "function": {
-                "name": "get_tweets",
-                "arguments": '{"page": 1, "limit": 100}',
-            },
+    def test_ask_returns_miranda_answer_without_another_coco_llm_call(self) -> None:
+        miranda_call = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "function": {
+                                    "name": "miranda",
+                                    "arguments": '{"request": "このツイートについて教えて"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
         }
-        initial_message = {"role": "assistant", "tool_calls": [tool_call]}
-        final_response = {
-            "choices": [{"message": {"role": "assistant", "content": "Tweet answer"}}]
-        }
+        miranda_result = {"answer": "Tweet answer", "tool_results": [{"answer": "Tweet answer"}]}
 
         with (
-            patch("coco.execute_tool", return_value=tweet_data) as execute_tool,
-            patch("coco.call_llm", return_value=final_response) as call_llm,
+            patch("coco.retrieve_knowledge", return_value=[]),
+            patch("coco.load_learned_knowledge", return_value=[]),
+            patch("coco.execute_tool", return_value=miranda_result) as execute_tool,
+            patch("coco.call_llm", return_value=miranda_call) as call_llm,
         ):
-            answer, results = coco.run_wiki_tool_react(
-                [{"role": "user", "content": "このツイートについて教えて"}],
-                initial_message,
-            )
+            result = coco.ask(coco.AskRequest(query="このツイートについて教えて"))
 
-        self.assertEqual(answer, "Tweet answer")
-        self.assertEqual(results, [tweet_data])
-        execute_tool.assert_called_once_with("get_tweets", {"page": 1, "limit": 100})
-        tool_message = call_llm.call_args.args[0][-1]
-        self.assertIn("Miranda can answer this tweet question.", tool_message["content"])
+        self.assertEqual(result["tool"], "miranda")
+        self.assertEqual(result["answer"], "Tweet answer")
+        self.assertEqual(result["tool_result"], miranda_result)
+        execute_tool.assert_called_once_with("miranda", {"request": "このツイートについて教えて"})
+        call_llm.assert_called_once()
 
 
 class ToolExecutionTests(unittest.TestCase):
@@ -572,10 +592,7 @@ class WikiToolReactTests(unittest.TestCase):
         )
 
     def test_wiki_do_tool_description_mentions_dokuwiki_not_markdown(self) -> None:
-        wiki_do = next(
-            tool for tool in coco.LLM_TOOL_LIST
-            if tool["function"]["name"] == "wiki_do"
-        )
+        wiki_do = WIKI_DO_TOOL_SPEC
 
         self.assertIn("DokuWiki", wiki_do["function"]["description"])
         self.assertIn("not standard Markdown", wiki_do["function"]["description"])
@@ -607,7 +624,7 @@ class WikiToolReactTests(unittest.TestCase):
             patch("coco.execute_tool", side_effect=[[{"id": "infra:docker"}], "Docker page"]) as execute_tool,
             patch("coco.call_llm", side_effect=[follow_up, final_response]) as call_llm,
         ):
-            answer, results = coco.run_wiki_tool_react(
+            answer, results = coco.run_shiki_react(
                 [{"role": "user", "content": "docker のページを見つけて"}],
                 initial_message,
             )
@@ -615,8 +632,8 @@ class WikiToolReactTests(unittest.TestCase):
         self.assertEqual(answer, "Final wiki answer")
         self.assertEqual(results, [[{"id": "infra:docker"}], "Docker page"])
         self.assertEqual(execute_tool.call_count, 2)
-        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.MIRANDA_TOOL_LIST)
-        self.assertEqual(call_llm.call_args_list[1].kwargs["tools"], coco.MIRANDA_TOOL_LIST)
+        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
+        self.assertEqual(call_llm.call_args_list[1].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
 
     def test_wiki_tool_react_serializes_xmlrpc_datetime_results(self) -> None:
         tool_call = {
@@ -635,7 +652,7 @@ class WikiToolReactTests(unittest.TestCase):
             patch("coco.execute_tool", return_value={"updated": DateTime("20260908T120000")}) as execute_tool,
             patch("coco.call_llm", return_value=final_response) as call_llm,
         ):
-            answer, results = coco.run_wiki_tool_react(
+            answer, results = coco.run_shiki_react(
                 [{"role": "user", "content": "start を見て"}],
                 initial_message,
             )
@@ -643,7 +660,7 @@ class WikiToolReactTests(unittest.TestCase):
         self.assertEqual(answer, "done")
         self.assertEqual(results, [{"updated": DateTime("20260908T120000")}])
         execute_tool.assert_called_once()
-        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.MIRANDA_TOOL_LIST)
+        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
 
     def test_wiki_tool_react_compacts_large_tool_results_before_llm_roundtrip(self) -> None:
         large_page = "page-" + ("x" * (coco.TOOL_PROMPT_VALUE_LIMIT + 500))
@@ -663,7 +680,7 @@ class WikiToolReactTests(unittest.TestCase):
             patch("coco.execute_tool", return_value=large_page),
             patch("coco.call_llm", return_value=final_response) as call_llm,
         ):
-            answer, results = coco.run_wiki_tool_react(
+            answer, results = coco.run_shiki_react(
                 [{"role": "user", "content": "start を見て"}],
                 initial_message,
             )
@@ -699,7 +716,7 @@ class WikiToolReactTests(unittest.TestCase):
             {"role": "system", "content": "s" * 5000},
             {"role": "user", "content": "u" * 5000},
         ]
-        tools = [next(tool for tool in coco.LLM_TOOL_LIST if tool["function"]["name"] == "wiki_do")]
+        tools = [WIKI_DO_TOOL_SPEC]
 
         with patch("coco.requests.post", side_effect=[error_response, success_response]) as post:
             result = coco.call_llm(messages, tools=tools)

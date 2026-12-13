@@ -27,10 +27,10 @@ from llm_masking import Masker
 from tools.miranda.agent import (
     MIRANDA_AGENT_NAMES,
     MIRANDA_AGENT_REQUEST_ARGS,
+    MIRANDA_AGENT_TOOL_LIST,
+    MIRANDA_ANSWERING_AGENTS,
     MIRANDA_TOOL_HANDLERS,
-    MIRANDA_TOOL_LIST as MIRANDA_AGENT_TOOL_LIST,
     MIRANDA_OWN_TOOL_LIST,
-    MIRANDA_TOOL_NAMES,
     MirandaAgent,
     agents_marked_in_request,
     format_miranda_tools,
@@ -48,6 +48,7 @@ from tools.daz.agent import (
     DAZ_TOOL_LIST,
     DAZ_TOOL_NAMES,
     MAX_DAZ_STEPS,
+    PendingDazChanges,
     apply_daz_change,
     pending_daz_changes,
 )
@@ -820,8 +821,7 @@ LLM_TOOL_LIST = [
           }
       }
   },
-  # wiki_do と get_tweets は Yukari (Miranda の agent) のツールとして MIRANDA_AGENT_TOOL_LIST に入っている
-  *MIRANDA_AGENT_TOOL_LIST,
+  # Miranda 配下 (Hideko / Andy / Yukari と、そのツール) は見せない。Coco は miranda に依頼するだけ
   MirandaAgent.tool_spec,
   *SHIKI_TOOL_LIST,
   {
@@ -847,23 +847,6 @@ WEB_SEARCH_TOOL_LIST = [
     tool for tool in LLM_TOOL_LIST if tool["function"]["name"] == "web_search"
 ]
 
-WIKI_TOOL_NAMES = {
-    "get_wiki_it_page",
-    "list_wiki_it_pages",
-    "search_wiki_it",
-    "wiki_do",
-}
-
-WIKI_TOOL_LIST = [
-    tool for tool in LLM_TOOL_LIST if tool["function"]["name"] in WIKI_TOOL_NAMES
-]
-
-# wiki_do は WIKI_TOOL_LIST と MIRANDA_AGENT_TOOL_LIST の両方にあるので、重ならないようにする
-MIRANDA_TOOL_LIST = [
-    *(tool for tool in WIKI_TOOL_LIST if tool["function"]["name"] not in MIRANDA_TOOL_NAMES),
-    *MIRANDA_AGENT_TOOL_LIST,
-]
-
 WIKI_IT_TOOL_NAMES = {
     "get_wiki_it_page",
     "list_wiki_it_pages",
@@ -875,8 +858,6 @@ SHIKI_REACT_TOOL_NAMES = WIKI_IT_TOOL_NAMES | SHIKI_TOOL_NAMES
 SHIKI_REACT_TOOL_LIST = [
     tool for tool in LLM_TOOL_LIST if tool["function"]["name"] in SHIKI_REACT_TOOL_NAMES
 ]
-
-MAX_WIKI_TOOL_STEPS = 3
 
 TOOL_HANDLERS = {
     "query_pc": lambda args: call_pc(args["query"]),
@@ -1505,17 +1486,20 @@ def run_web_search_react(messages: list[dict], initial_message: dict) -> tuple[s
     )
 
 
-def run_wiki_tool_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
-    return run_tool_react(
-        messages,
-        initial_message,
-        allowed_tool_names=WIKI_TOOL_NAMES | MIRANDA_TOOL_NAMES,
-        allowed_tools=MIRANDA_TOOL_LIST,
-        max_steps=MAX_WIKI_TOOL_STEPS,
-    )
-
-
 MAX_MIRANDA_STEPS = 5
+
+# agent が答えと別に返すもの (Andy の SQL と取ってきた行)。coco_facade の「Tool: miranda」に出る
+AGENT_PASSTHROUGH_KEYS = ("query", "rows")
+
+
+def _agent_passthrough(result) -> dict:
+    """自分で答えを書く agent の結果を、まとめ直さずに {answer, tool_results} にする。"""
+    if not isinstance(result, dict):
+        return {"answer": json.dumps(result, ensure_ascii=False, default=str), "tool_results": [result]}
+    response = {"answer": result.get("answer") or result.get("error") or ""}
+    response.update({key: result[key] for key in AGENT_PASSTHROUGH_KEYS if key in result})
+    response["tool_results"] = [result]
+    return response
 
 
 def run_miranda(request: str, agents: list[str] | None = None) -> dict:
@@ -1562,30 +1546,15 @@ def run_miranda(request: str, agents: list[str] | None = None) -> dict:
         except ValueError as error:
             return {"tool_name": "miranda", "error": str(error)}
         return {"answer": format_miranda_tools(tools, agent), "tool_results": [tools]}
-    if tool_calls and tool_calls[0]["function"]["name"] == "andy":
-        # Andy は自分で答えを書くので、Miranda の LLM にまとめ直させない (実機で毎回 13〜15s かかっていた)
+    if tool_calls and tool_calls[0]["function"]["name"] in MIRANDA_ANSWERING_AGENTS:
+        # Andy / Yukari は自分で答えを書くので、Miranda の LLM にまとめ直させない (実機で毎回 13〜15s かかっていた)
+        agent = tool_calls[0]["function"]["name"]
         try:
             args = json.loads(tool_calls[0]["function"].get("arguments") or "{}")
         except ValueError:
             args = {}
-        result = execute_tool("andy", args if isinstance(args, dict) else {})
-        answer = result.get("answer") or result.get("error") or ""
-        # 取ってきた行は答えとは別に返す (coco_facade の「Tool: miranda」に出る)
-        return {
-            "answer": answer,
-            "query": result.get("query"),
-            "rows": result.get("rows"),
-            "tool_results": [result],
-        }
-    if tool_calls and tool_calls[0]["function"]["name"] == "yukari":
-        # Yukari も自分で答えを書くので、Andy と同じく Miranda の LLM にまとめ直させない
-        try:
-            args = json.loads(tool_calls[0]["function"].get("arguments") or "{}")
-        except ValueError:
-            args = {}
-        result = execute_tool("yukari", args if isinstance(args, dict) else {})
-        answer = result.get("answer") or result.get("error") or ""
-        return {"answer": answer, "tool_results": [result]}
+        result = execute_tool(agent, args if isinstance(args, dict) else {})
+        return _agent_passthrough(result)
 
     answer, results = run_tool_react(
         messages,
@@ -2165,6 +2134,8 @@ def parse_tools_command(query: str) -> tuple[list[str], str] | None:
 
 def _available_tool_lists() -> dict[str, dict]:
     tools = {tool["function"]["name"]: tool for tool in LLM_TOOL_LIST}
+    # Miranda 直属の agent は Coco の LLM には見せないが、/tools では指定できる (Routing)
+    tools.update({tool["function"]["name"]: tool for tool in MIRANDA_AGENT_TOOL_LIST})
     if CANVA_REST_ENABLED:
         tools.update({tool["function"]["name"]: tool for tool in CANVA_TOOL_LIST})
     return {name: tool for name, tool in tools.items() if name in TOOL_HANDLERS}
@@ -2323,6 +2294,10 @@ def run_tools_skill(query: str) -> dict | None:
                     [*results, job],
                     tool_name,
                 )
+            elif tool_name in SHELL_TOOL_NAMES:
+                # /tools で指定されていても、LLM が書いたコマンドはユーザーの確認を挟む
+                response = ask_shell_confirmation(conversation, msg, tool_call, args, results)
+                return {"skill": "tools", "tools": names, **response}
             else:
                 result = execute_tool(tool_name, args)
                 last_tool = tool_name
@@ -2466,6 +2441,207 @@ def cancel(req: CancelRequest):
     return {"status": "cancelled", "request_id": req.request_id}
 
 
+# --- run_shell / run_powershell の確認 ------------------------------------------------
+# LLM が書いたコマンドは、ユーザーが確認するまで実行しない。DAZ のシーン変更と同じく
+# 確認画面 (confirmation) を返し、POST /confirm で承認されたら実行する。
+
+SHELL_TOOL_NAMES = {"run_shell", "run_powershell"}
+SHELL_TOOL_PLACES = {
+    "run_shell": "Linux (WSL) の bash",
+    "run_powershell": "Windows の PowerShell",
+}
+# 確認待ちのコマンド。入れ物は DAZ の確認待ちと同じもの (期限付き・1 回だけ取り出せる)
+pending_shell_commands = PendingDazChanges()
+
+
+def ask_shell_confirmation(
+    conversation: list[dict], message: dict, tool_call: dict, args: dict, results: list
+) -> dict:
+    """コマンドを実行せずに確認待ちにし、確認画面を返す。"""
+    tool_name = tool_call["function"]["name"]
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        result = {"tool_name": tool_name, "error": "command is required"}
+        return {
+            "tool": tool_name,
+            "tool_result": result,
+            "tool_results": [*results, result],
+            "answer": "実行するコマンドが指定されていなかったため、何も実行していません。",
+        }
+
+    summary = f"{SHELL_TOOL_PLACES[tool_name]} で次のコマンドを実行します。内容を確認して実行してください。"
+    confirm_id = pending_shell_commands.add(
+        {
+            "tool_name": tool_name,
+            "command": command,
+            "conversation": conversation
+            + [{"role": "assistant", "content": message.get("content") or "", "tool_calls": [tool_call]}],
+            "tool_call_id": tool_call["id"],
+            "results": results,
+        }
+    )
+    pending_result = {"tool_name": tool_name, "pending_confirmation": True, "command": command}
+    return {
+        "tool": tool_name,
+        "tool_result": pending_result,
+        "tool_results": [*results, pending_result],
+        "answer": f"{summary}\n\n{command}",
+        "confirmation": {"id": confirm_id, "summary": summary, "script": command},
+    }
+
+
+def confirm_shell_command(pending: dict, approved: bool) -> dict:
+    """確認待ちのコマンドを実行 (またはキャンセル) し、結果から LLM に答えさせる。"""
+    tool_name = pending["tool_name"]
+    command = pending["command"]
+    if not approved:
+        return {
+            "tool": tool_name,
+            "tool_result": {"executed": False, "command": command},
+            "answer": "コマンドの実行をキャンセルしました。何も実行していません。",
+        }
+
+    result = execute_tool(tool_name, {"command": command})
+    if isinstance(result, dict):
+        result = {"approved_by_user": True, **result}
+    results = [*pending["results"], result]
+    conversation = [*pending["conversation"], _tool_result_message(pending["tool_call_id"], result)]
+    # 続けてツールを呼ばせると次のコマンドも確認が要るので、ここでは結果から答えさせるだけにする
+    message, llm_error = extract_assistant_message(call_llm(conversation))
+    if llm_error is not None or not (message.get("content") or "").strip():
+        answer = "コマンドの実行結果:\n" + json.dumps(
+            compact_tool_result_for_prompt(result), ensure_ascii=False, indent=2, default=str
+        )
+        if llm_error is not None:
+            answer = f"{llm_error}\n\n{answer}"
+    else:
+        answer = message["content"]
+    return {
+        "tool": tool_name,
+        "tool_result": result,
+        "tool_results": results,
+        "answer": answer,
+    }
+
+
+# --- /ask のルーティング ---------------------------------------------------------
+# Coco の LLM が最初に呼んだツールの名前で、その後の処理 (route) を決める。
+# route は (user_input, messages, msg) を受け取り、/ask の応答 (dict) を返す。
+# 表にないツールは _run_single_tool_route (1 回実行して、結果から LLM に答えさせる)。
+
+
+def _react_route(runner):
+    """ReAct で回すツール群の route。runner は (messages, msg) -> (answer, results)。"""
+
+    def run(user_input: str, messages: list[dict], msg: dict) -> dict:
+        tool_name = msg["tool_calls"][0]["function"]["name"]
+        answer, results = runner(messages, msg)
+        return {
+            "tool": tool_name,
+            "tool_result": results[-1],
+            "tool_results": results,
+            "answer": maybe_rewrite_media_refusal(user_input, answer),
+        }
+
+    return run
+
+
+def _run_daz_route(user_input: str, messages: list[dict], msg: dict) -> dict:
+    return run_daz_react(messages, msg)
+
+
+def _run_miranda_route(user_input: str, messages: list[dict], msg: dict) -> dict:
+    """Miranda は自分で ReAct を回して答えるので、Coco の LLM にまとめ直させない。"""
+    tool_call = msg["tool_calls"][0]
+    args = json.loads(tool_call["function"]["arguments"])
+    result = execute_tool("miranda", args)
+    answer = result.get("answer") or result.get("error") or ""
+    return {
+        "tool": "miranda",
+        "tool_result": result,
+        "answer": maybe_rewrite_media_refusal(user_input, answer),
+    }
+
+
+def _run_image_route(user_input: str, messages: list[dict], msg: dict) -> dict:
+    tool_call = msg["tool_calls"][0]
+    args = json.loads(tool_call["function"]["arguments"])
+    job = start_image_job(args.get("prompt", user_input))
+    return {
+        "tool": "generate_image",
+        "tool_result": job,
+        "answer": f"画像を生成しています（バックグラウンド実行中）。\nprompt: {job['prompt']}",
+    }
+
+
+def _run_shell_route(user_input: str, messages: list[dict], msg: dict) -> dict:
+    tool_call = msg["tool_calls"][0]
+    try:
+        args = json.loads(tool_call["function"].get("arguments") or "{}")
+    except ValueError:
+        args = {}
+    return ask_shell_confirmation(messages, msg, tool_call, args if isinstance(args, dict) else {}, [])
+
+
+def _run_single_tool_route(user_input: str, messages: list[dict], msg: dict) -> dict:
+    """ツールを 1 回実行し、結果から LLM に答えさせる。"""
+    tool_call = msg["tool_calls"][0]
+    tool_name = tool_call["function"]["name"]
+    args = json.loads(tool_call["function"]["arguments"])
+    result = execute_tool(tool_name, args)
+
+    tool_error_answer = build_tool_error_answer(user_input, tool_name, result)
+    if tool_error_answer is not None:
+        return {
+            "tool": tool_name,
+            "tool_result": result,
+            "answer": tool_error_answer,
+        }
+
+    res2 = call_llm(messages + [
+        {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+        {
+            "role": "tool",
+            "tool_call_id": tool_call["id"],
+            "content": json.dumps(result)
+        }
+    ])
+
+    res2_msg, llm_error = extract_assistant_message(res2)
+    if llm_error is not None:
+        return {
+            "tool": tool_name,
+            "tool_result": result,
+            "answer": llm_error,
+        }
+
+    final_answer = res2_msg.get("content", "")
+    final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
+
+    return {
+        "tool": tool_name,
+        "tool_result": result,
+        "answer": final_answer
+    }
+
+
+def _routes(tool_names, run_route) -> dict:
+    return {name: run_route for name in tool_names}
+
+
+TOOL_ROUTES = {
+    **_routes({"web_search"}, _react_route(run_web_search_react)),
+    **_routes(DAZ_TOOL_NAMES, _run_daz_route),
+    **_routes(KYOKO_TOOL_NAMES, _react_route(run_kyoko_react)),
+    **(_routes(CANVA_TOOL_NAMES, _react_route(run_canva_react)) if CANVA_REST_ENABLED else {}),
+    **_routes(CANVA_MCP_TOOL_NAMES, _react_route(run_canva_mcp_react)),
+    **_routes(SHIKI_TOOL_NAMES, _react_route(run_shiki_react)),
+    **_routes({"miranda"}, _run_miranda_route),
+    **_routes({"generate_image"}, _run_image_route),
+    **_routes(SHELL_TOOL_NAMES, _run_shell_route),
+}
+
+
 def _ask(req: AskRequest):
     store_content = parse_store_command(req.query)
     if store_content is not None:
@@ -2502,118 +2678,9 @@ def _ask(req: AskRequest):
         answer = maybe_rewrite_media_refusal(user_input, msg.get("content", ""))
         return {"answer": answer}
 
-    tool_call = msg["tool_calls"][0]
-
-    tool_name = tool_call["function"]["name"]
-    if tool_name == "web_search":
-        final_answer, web_search_results = run_web_search_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": web_search_results[-1],
-            "tool_results": web_search_results,
-            "answer": final_answer,
-        }
-
-    if tool_name in DAZ_TOOL_NAMES:
-        return run_daz_react(messages, msg)
-
-    if tool_name in KYOKO_TOOL_NAMES:
-        final_answer, kyoko_results = run_kyoko_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": kyoko_results[-1],
-            "tool_results": kyoko_results,
-            "answer": final_answer,
-        }
-
-    if CANVA_REST_ENABLED and tool_name in CANVA_TOOL_NAMES:
-        final_answer, canva_results = run_canva_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": canva_results[-1],
-            "tool_results": canva_results,
-            "answer": final_answer,
-        }
-
-    if tool_name in CANVA_MCP_TOOL_NAMES:
-        final_answer, canva_mcp_results = run_canva_mcp_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": canva_mcp_results[-1],
-            "tool_results": canva_mcp_results,
-            "answer": final_answer,
-        }
-
-    if tool_name in SHIKI_TOOL_NAMES:
-        final_answer, shiki_results = run_shiki_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": shiki_results[-1],
-            "tool_results": shiki_results,
-            "answer": final_answer,
-        }
-
-    if tool_name in MIRANDA_TOOL_NAMES:
-        final_answer, wiki_tool_results = run_wiki_tool_react(messages, msg)
-        final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-        return {
-            "tool": tool_name,
-            "tool_result": wiki_tool_results[-1],
-            "tool_results": wiki_tool_results,
-            "answer": final_answer,
-        }
-
-    args = json.loads(tool_call["function"]["arguments"])
-
-    if tool_name == "generate_image":
-        job = start_image_job(args.get("prompt", user_input))
-        return {
-            "tool": tool_name,
-            "tool_result": job,
-            "answer": f"画像を生成しています（バックグラウンド実行中）。\nprompt: {job['prompt']}",
-        }
-
-    result = execute_tool(tool_name, args)
-
-    tool_error_answer = build_tool_error_answer(user_input, tool_name, result)
-    if tool_error_answer is not None:
-        return {
-            "tool": tool_name,
-            "tool_result": result,
-            "answer": tool_error_answer,
-        }
-
-
-    res2 = call_llm(messages + [
-        {"role": "assistant", "content": "", "tool_calls": [tool_call]},
-        {
-            "role": "tool",
-            "tool_call_id": tool_call["id"],
-            "content": json.dumps(result)
-        }
-    ])
-
-    res2_msg, llm_error = extract_assistant_message(res2)
-    if llm_error is not None:
-        return {
-            "tool": tool_name,
-            "tool_result": result,
-            "answer": llm_error,
-        }
-
-    final_answer = res2_msg.get("content", "")
-    final_answer = maybe_rewrite_media_refusal(user_input, final_answer)
-
-    return {
-        "tool": tool_name,
-        "tool_result": result,
-        "answer": final_answer
-    }
+    tool_name = msg["tool_calls"][0]["function"]["name"]
+    run_route = TOOL_ROUTES.get(tool_name, _run_single_tool_route)
+    return run_route(user_input, messages, msg)
 
 
 class ConfirmRequest(BaseModel):
@@ -2623,9 +2690,12 @@ class ConfirmRequest(BaseModel):
 
 @app.post("/confirm")
 def confirm(req: ConfirmRequest):
-    """Run (or cancel) a DAZ scene change the user was asked to confirm."""
+    """Run (or cancel) a DAZ scene change or a shell command the user was asked to confirm."""
     pending = pending_daz_changes.pop(req.id)
     if pending is None:
+        shell_pending = pending_shell_commands.pop(req.id)
+        if shell_pending is not None:
+            return confirm_shell_command(shell_pending, req.approved)
         return {
             "tool": DAZ_MODIFY_TOOL,
             "tool_result": {"applied": False},

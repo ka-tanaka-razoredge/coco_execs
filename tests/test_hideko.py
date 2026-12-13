@@ -56,8 +56,9 @@ def _collect_identifiers(value, identifiers: list) -> list:
 class HidekoRegistrationTests(unittest.TestCase):
     def test_registered_as_miranda_tool(self) -> None:
         names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
-        self.assertEqual(names.count("hideko"), 1)
-        self.assertIn("hideko", miranda.MIRANDA_TOOL_NAMES)
+        # Coco の LLM には見せず、Miranda の LLM にだけ渡す
+        self.assertNotIn("hideko", names)
+        self.assertIn("hideko", miranda.MIRANDA_OWN_TOOL_NAMES)
         self.assertIn("hideko", coco.TOOL_HANDLERS)
 
 

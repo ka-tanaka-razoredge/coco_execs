@@ -49,8 +49,8 @@ def test_miranda_is_not_given_query_razor_edge():
     assert "andy" in names
     assert "query_razor_edge" not in names
     assert "query_razor_edge" not in coco.MirandaAgent.system_prompt
-    # Coco からは引き続き使える
-    assert "query_razor_edge" in [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
+    # Coco の LLM にも見せない (Coco は miranda に依頼するだけ)
+    assert "query_razor_edge" not in [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
 
 
 def test_tools_miranda_passes_request_as_is_without_coco_llm(monkeypatch):

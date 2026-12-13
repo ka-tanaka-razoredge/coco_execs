@@ -15,15 +15,17 @@ coco.py から呼ばれる、Hideko・DokuWiki(Do)・Database razoredge との n
 
 ## tools
 
+Coco の LLM が持つ Miranda 関係のツールは `miranda` だけ。Coco は依頼文を Miranda に渡し、Miranda の答えをまとめ直さずに返す。下の表のツールはどれも Coco の LLM には見せない(`hideko`・`andy`・`yukari` は `/tools` でだけ指定できる)。
+
 | ツール | 対象 |
 | --- | --- |
-| `query_razor_edge` | Database razoredge(read-only SQL)。Andy のツール(`andy/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
+| `query_razor_edge` | Database razoredge(read-only SQL)。Andy のツール(`andy/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
 | `hideko` | Hideko(自然言語 → SailingShip JSON) |
-| `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
+| `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda 自身の LLM にも Coco の LLM にも渡さない |
 | `andy` | Andy(自然言語の質問 → read-only SQL → 結果から回答)。Database razoredge の担当 |
 | `yukari` | Yukari(依頼 → `get_tweets` / `wiki_do` を呼ぶ → 結果から回答)。tweets と DokuWiki(Do)の担当 |
-| `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
-| `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM には渡さず、Coco にだけ見せる |
+| `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
+| `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
 
 ## /tools による Routing
 

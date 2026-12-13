@@ -79,15 +79,26 @@ def test_ask_uses_only_named_tools(monkeypatch):
 
     result = coco.ask(coco.AskRequest(query="/tools web_search, run_shell Python を比べて"))
 
+    # run_shell は指定されていても、実行前にユーザーの確認を挟む
     assert result["skill"] == "tools"
     assert result["tools"] == ["web_search", "run_shell"]
-    assert result["answer"] == "最新は 3.14、手元は 3.10 です"
+    assert result["tool"] == "run_shell"
+    assert result["confirmation"]["script"] == "python3 --version"
+    assert executed == [("web_search", {"query": "python latest"})]
+    assert len(result["tool_results"]) == 2
+    assert result["tool_results"][-1]["pending_confirmation"] is True
+
+    confirmed = coco.confirm(coco.ConfirmRequest(id=result["confirmation"]["id"], approved=True))
+
+    assert confirmed["answer"] == "最新は 3.14、手元は 3.10 です"
     assert executed == [
         ("web_search", {"query": "python latest"}),
         ("run_shell", {"command": "python3 --version"}),
     ]
-    assert result["tool"] == "run_shell"
-    assert len(result["tool_results"]) == 2
+    assert confirmed["tool"] == "run_shell"
+    assert len(confirmed["tool_results"]) == 2
+    # 確認後は結果から答えさせるだけで、続けてツールを呼ばせない
+    assert calls[-1][1] is None
     first_messages, first_tools = calls[0]
     assert tool_names(first_tools) == ["web_search", "run_shell"]
     assert "web_search, run_shell" in first_messages[0]["content"]
