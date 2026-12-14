@@ -44,12 +44,64 @@ def test_list_miranda_tools_is_answered_by_code_without_second_llm_call(monkeypa
         assert f"- {name}: " in result["answer"]
 
 
+def test_miranda_tool_list_reaches_chat_ui_as_cards(monkeypatch):
+    monkeypatch.setattr(
+        coco, "call_llm", lambda messages, tools=None: tool_call_message("list_miranda_tools", {})
+    )
+
+    # /tools miranda、/tools <agent> (符帳なし)、Coco のプロンプトで呼んだ LLM が miranda を選ぶ経路
+    responses = [
+        coco.ask(coco.AskRequest(query="/tools miranda list your tools")),
+        coco.ask(coco.AskRequest(query="/tools andy, yukari list your tools")),
+        coco._run_miranda_route(
+            "list your tools",
+            [],
+            {"tool_calls": [{"function": {"name": "miranda", "arguments": '{"request": "list your tools"}'}}]},
+        ),
+    ]
+
+    # Miranda の一覧はすべて Miranda 直属の agent なので、agent の段だけ
+    for response in responses:
+        assert [card["name"] for card in response["agent_cards"]] == ["hideko", "andy", "yukari"]
+        assert all(card["description"] for card in response["agent_cards"])
+        assert "tool_cards" not in response
+        assert "descendant_cards" not in response
+
+
+def test_sub_agent_tool_list_is_tool_cards(monkeypatch):
+    monkeypatch.setattr(
+        coco,
+        "call_llm",
+        lambda messages, tools=None: tool_call_message("list_miranda_tools", {"agent": "andy"}),
+    )
+
+    response = coco.ask(coco.AskRequest(query="/tools miranda list andy's tools"))
+
+    # Andy の一覧は Andy のツールなので、ツールの段
+    assert response["tool_cards"] == coco.list_miranda_tools("andy")
+    assert "agent_cards" not in response
+
+
+def test_miranda_answer_has_no_cards(monkeypatch):
+    monkeypatch.setattr(
+        coco, "run_tool_react", lambda *a, **k: ("答え", [])
+    )
+    monkeypatch.setattr(
+        coco, "call_llm", lambda messages, tools=None: {"choices": [{"message": {"content": "答え"}}]}
+    )
+
+    response = coco.ask(coco.AskRequest(query="/tools miranda こんにちは"))
+
+    for key in coco.TOOL_CARD_GROUPS:
+        assert key not in response
+
+
 def test_miranda_is_not_given_query_razor_edge():
     names = {tool["function"]["name"] for tool in coco.MIRANDA_OWN_TOOL_LIST}
     assert "andy" in names
     assert "query_razor_edge" not in names
     assert "query_razor_edge" not in coco.MirandaAgent.system_prompt
-    # Coco の LLM にも見せない (Coco は miranda に依頼するだけ)
+    # Coco の LLM 呼び出しにも渡さない (Coco は miranda に依頼するだけ)
     assert "query_razor_edge" not in [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
 
 
@@ -62,7 +114,7 @@ def test_tools_miranda_passes_request_as_is_without_coco_llm(monkeypatch):
         return {"answer": "見つかりました", "tool_results": []}
 
     def no_coco_llm(*args, **kwargs):
-        raise AssertionError("Coco's LLM must not be called for /tools miranda")
+        raise AssertionError("Coco must not call the LLM for /tools miranda")
 
     monkeypatch.setattr(coco, "run_miranda", fake_run_miranda)
     monkeypatch.setitem(coco.TOOL_HANDLERS, "miranda", lambda args: fake_run_miranda(args["request"]))

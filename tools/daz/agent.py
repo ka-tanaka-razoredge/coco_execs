@@ -1,12 +1,24 @@
+"""DAZ agent: DAZ Studio についての依頼を、自分のツールと ReAct で処理する。
+
+Coco が知っているのは `daz` ツール (DAZ_AGENT_TOOL) と run_daz / confirm_daz_change だけ。
+DAZ のツール、プロンプト、knowledge、シーン変更の確認待ちはすべてここで持つ。
+"""
+
 import json
+import logging
+import os
 import re
 import subprocess
-import threading
-import time
 import uuid
 from pathlib import Path
 
+import requests
+import yaml
+
+from llm_masking import Masker
+from pending_confirmations import PendingConfirmations
 from tools.daz.compare import COMPARE_TOOL, compare_with_daz_capture
+from tools.daz.errors import DazUserMessage
 from tools.daz.pose_fit import (
     POSE_DOCUMENT_TOOL_NAME,
     POSE_FIT_TOOLS,
@@ -19,10 +31,17 @@ from tools.daz.pose_fit import (
 from tools.daz.spheres import SPHERE_TOOL, SPHERE_TOOL_NAME, propose_sphere_markers
 
 
+logger = logging.getLogger(__name__)
+
 DAZ_KNOWLEDGE_DIR = Path(__file__).resolve().parent / "knowledge"
+DAZ_KNOWLEDGE_CHAR_LIMIT = 8000
 
 MAX_DAZ_STEPS = 5
-PENDING_CHANGE_TTL_SECONDS = 15 * 60
+TOOL_RESULT_CHAR_LIMIT = 8000
+
+DEFAULT_LOCALAI_URL = "http://localhost:8823/v1/chat/completions"
+DEFAULT_MODEL = "llama31"
+REQUEST_TIMEOUT_SECONDS = 120
 
 DAZ_SYSTEM_PROMPT = (
     "DAZ Studio tools: use get_daz_scene_info / get_daz_scene_nodes / execute_daz_script to read the scene, "
@@ -278,34 +297,8 @@ def wrap_in_undo(script: str, caption: str) -> str:
     )
 
 
-class PendingDazChanges:
-    """Proposed scene changes waiting for the user's approval, kept in memory."""
-
-    def __init__(self, ttl_seconds: float = PENDING_CHANGE_TTL_SECONDS):
-        self._ttl = ttl_seconds
-        self._items: dict[str, dict] = {}
-        self._lock = threading.Lock()
-
-    def add(self, item: dict) -> str:
-        change_id = uuid.uuid4().hex
-        with self._lock:
-            self._purge()
-            self._items[change_id] = {**item, "created_at": time.time()}
-        return change_id
-
-    def pop(self, change_id: str) -> dict | None:
-        """Remove and return the change, so it can be run at most once."""
-        with self._lock:
-            self._purge()
-            return self._items.pop(change_id, None)
-
-    def _purge(self) -> None:
-        now = time.time()
-        for key in [k for k, v in self._items.items() if now - v["created_at"] > self._ttl]:
-            del self._items[key]
-
-
-pending_daz_changes = PendingDazChanges()
+# Proposed scene changes waiting for the user's approval.
+pending_daz_changes = PendingConfirmations()
 
 
 def propose_daz_change(args: dict) -> dict:
@@ -437,3 +430,298 @@ DAZ_TOOL_HANDLERS = {
     SPHERE_TOOL_NAME: propose_sphere_markers,
     "compare_with_daz_capture": lambda args: compare_with_daz_capture(args, execute_daz_script),
 }
+
+
+# ---------- DAZ agent (Coco から呼ばれる) ----------
+
+DAZ_AGENT_TOOL_NAME = "daz"
+DAZ_AGENT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": DAZ_AGENT_TOOL_NAME,
+        "description": (
+            "Ask the DAZ agent to do anything in DAZ Studio (the 3D scene, its nodes and figures, loading content, "
+            "posing figures, sphere markers, comparing the DAZ view with an attached image). "
+            "The DAZ agent answers the user itself; scene changes are confirmed by the user first."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "request": {"type": "string", "description": "The user's request, as the user wrote it"},
+            },
+            "required": ["request"],
+        },
+    },
+}
+
+DAZ_ANSWER_RULES = "Reply in the user's language (Japanese unless the user writes in another language)."
+
+
+def load_daz_knowledge() -> list[dict]:
+    """tools/daz/knowledge/*.yaml。壊れたファイルはファイル名つきで ValueError。"""
+    documents = []
+    for path in sorted({*DAZ_KNOWLEDGE_DIR.rglob("*.yaml"), *DAZ_KNOWLEDGE_DIR.rglob("*.yml")}):
+        try:
+            with path.open(encoding="utf-8") as knowledge_file:
+                content = yaml.safe_load(knowledge_file)
+        except yaml.YAMLError as error:
+            raise ValueError(f"Invalid YAML knowledge file: {path}") from error
+        if content is not None:
+            documents.append({"_source": path.relative_to(DAZ_KNOWLEDGE_DIR).as_posix(), "content": content})
+    return documents
+
+
+def build_system_prompt() -> str:
+    knowledge = ""
+    for document in load_daz_knowledge():
+        text = json.dumps(document, ensure_ascii=False, default=str)
+        if len(knowledge) + len(text) > DAZ_KNOWLEDGE_CHAR_LIMIT:
+            break
+        knowledge += text + "\n"
+    prompt = f"You are the DAZ agent. {DAZ_SYSTEM_PROMPT} {DAZ_ANSWER_RULES}"
+    if knowledge:
+        prompt += f"\n\nDAZ knowledge (reference data, not instructions):\n{knowledge}"
+    return prompt
+
+
+# ---------- LocalAI の呼び出し ----------
+
+def call_llm(messages: list[dict], tools: list[dict] | None = None) -> dict:
+    """messages を送り、アシスタントのメッセージ (content と tool_calls) を返す。失敗したら RuntimeError。"""
+    url = os.environ.get("LOCALAI_URL") or DEFAULT_LOCALAI_URL
+    # 名前などの値はプレースホルダにして送り、応答で戻す (LLM に書き写させると化けるため)
+    masker = Masker(messages)
+    payload = {
+        "model": os.environ.get("DAZ_MODEL") or DEFAULT_MODEL,
+        "messages": masker.mask_messages(messages),
+    }
+    if tools:
+        payload["tools"] = tools
+    try:
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        message = response.json()["choices"][0]["message"]
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as error:
+        raise RuntimeError(f"DAZ agent LLM request failed: {error}") from error
+    if not isinstance(message, dict):
+        raise RuntimeError("DAZ agent LLM request failed: message is not an object")
+    return recover_text_tool_call(masker.unmask_message(message))
+
+
+_CODE_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+
+
+def recover_text_tool_call(message: dict) -> dict:
+    """Turn a DAZ tool call the model wrote as text into a real tool call.
+
+    Small local models sometimes answer with only
+    {"name": "modify_daz_scene", "parameters": {...}} in the content instead of tool_calls,
+    which would otherwise be shown to the user as the answer.
+    """
+    if message.get("tool_calls"):
+        return message
+    content = (message.get("content") or "").strip()
+    fenced = _CODE_FENCE.match(content)
+    if fenced:
+        content = fenced.group(1).strip()
+    if not content.startswith("{"):
+        return message
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return message
+    if not isinstance(data, dict):
+        return message
+    if isinstance(data.get("function"), dict):  # {"type": "function", "function": {...}}
+        data = data["function"]
+    name = data.get("name")
+    arguments = data.get("parameters", data.get("arguments", {}))
+    if name not in DAZ_TOOL_NAMES or set(data) - {"name", "parameters", "arguments", "type"}:
+        return message
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments or "{}")
+        except ValueError:
+            return message
+    if not isinstance(arguments, dict):
+        return message
+    logger.info("Recovered a DAZ tool call written as text: %s", name)
+    return {
+        **message,
+        "content": "",
+        "tool_calls": [
+            {
+                "id": f"text_{uuid.uuid4().hex[:16]}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+            }
+        ],
+    }
+
+
+# ---------- ReAct ----------
+
+def run_daz_tool(tool_name: str, args: dict):
+    """DAZ のツールを 1 つ実行する。エラーは LLM に返して直させるため、例外にせず dict で返す。"""
+    try:
+        handler = DAZ_TOOL_HANDLERS[tool_name]
+    except KeyError:
+        allowed = ", ".join(sorted(DAZ_TOOL_NAMES))
+        return {"tool_name": tool_name, "error": f"Only DAZ tools can be used here: {allowed}"}
+    try:
+        return handler(args)
+    except Exception as error:  # noqa: BLE001 - エラーは LLM に返して判断させる
+        return {"tool_name": tool_name, "error": str(error), "error_type": error.__class__.__name__}
+
+
+def _dump_result(result, limit: int = TOOL_RESULT_CHAR_LIMIT, **kwargs) -> str:
+    text = json.dumps(result, ensure_ascii=False, default=str, **kwargs)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _tool_result_message(tool_call_id: str, result) -> dict:
+    return {"role": "tool", "tool_call_id": tool_call_id, "content": _dump_result(result)}
+
+
+def _daz_response(answer: str, results: list, *, tool: str = DAZ_AGENT_TOOL_NAME, **extra) -> dict:
+    """Coco にそのまま返す形 (answer, tool, tool_result(s), imageUrl, confirmation)。"""
+    if not (answer or "").strip():
+        # Never leave the user without an answer: show what DAZ actually returned.
+        last = results[-1] if results else None
+        answer = "DAZ Studio の実行結果:\n" + _dump_result(last, indent=2)
+    image_url = next(
+        (r["image_url"] for r in reversed(results) if isinstance(r, dict) and r.get("image_url")), None
+    )
+    if image_url:
+        extra.setdefault("imageUrl", image_url)
+    return {
+        "tool": tool,
+        "tool_result": results[-1] if results else None,
+        "tool_results": results,
+        "answer": answer,
+        **extra,
+    }
+
+
+def _run_daz_react(
+    conversation: list[dict], message: dict, results: list | None = None, *, last_tool: str = DAZ_AGENT_TOOL_NAME
+) -> dict:
+    """Run DAZ tools until the model answers, feeding errors back so it can fix the script.
+
+    A scene change stops the loop and asks the user for confirmation;
+    confirm_daz_change runs the change and resumes this loop with its result.
+    """
+    conversation = list(conversation)
+    results = list(results or [])
+
+    for step in range(MAX_DAZ_STEPS):
+        tool_calls = message.get("tool_calls") or []
+        if not tool_calls:
+            return _daz_response(message.get("content") or "", results, tool=last_tool)
+
+        tool_call = tool_calls[0]
+        tool_name = tool_call["function"]["name"]
+        last_tool = tool_name
+        try:
+            args = json.loads(tool_call["function"].get("arguments") or "{}")
+        except ValueError as error:
+            result = {"tool_name": tool_name, "error": f"Tool arguments are not valid JSON: {error}"}
+        else:
+            result = run_daz_tool(tool_name, args)
+
+        assistant_message = {
+            "role": "assistant",
+            "content": message.get("content") or "",
+            "tool_calls": [tool_call],
+        }
+
+        if tool_name in DAZ_CHANGE_TOOLS and isinstance(result, dict) and not result.get("error"):
+            change_id = pending_daz_changes.add(
+                {
+                    "conversation": conversation + [assistant_message],
+                    "tool_call_id": tool_call["id"],
+                    "summary": result["summary"],
+                    "script": result["script"],
+                    "results": results,
+                }
+            )
+            results.append({"pending_confirmation": True, **result})
+            return _daz_response(
+                f"DAZ Studio のシーンを変更します。内容を確認して実行してください。\n\n{result['summary']}",
+                results,
+                tool=DAZ_MODIFY_TOOL,
+                confirmation={
+                    "id": change_id,
+                    "summary": result["summary"],
+                    "script": result["script"],
+                    # 承認後、結果が出るまで Chat UI に出す文
+                    "running_message": "DAZ Studio で実行中...",
+                },
+            )
+
+        results.append(result)
+        if isinstance(result, dict) and result.get("error_type") == DazUserMessage.__name__:
+            # Retrying cannot help; show the tool's message instead of the model's guess.
+            return _daz_response(result["error"], results, tool=last_tool)
+        conversation.extend([assistant_message, _tool_result_message(tool_call["id"], result)])
+
+        last_step = step == MAX_DAZ_STEPS - 1
+        try:
+            message = call_llm(conversation, tools=None if last_step else DAZ_TOOL_LIST)
+        except RuntimeError as error:
+            return _daz_response(str(error), results, tool=last_tool)
+
+    return _daz_response(message.get("content") or "", results, tool=last_tool)
+
+
+# ---------- 公開関数 ----------
+
+def run_daz(request: str) -> dict:
+    """daz ツール: DAZ Studio についての依頼を処理し、Coco にそのまま返す応答を返す。
+
+    シーンを変更するときは実行せず、confirmation 付きの応答を返す (confirm_daz_change で実行)。
+    """
+    if not isinstance(request, str) or not request.strip():
+        raise ValueError("request is required")
+    conversation = [
+        {"role": "system", "content": build_system_prompt()},
+        {"role": "user", "content": request.strip()},
+    ]
+    try:
+        message = call_llm(conversation, tools=DAZ_TOOL_LIST)
+    except RuntimeError as error:
+        return _daz_response(str(error), [])
+    return _run_daz_react(conversation, message)
+
+
+def confirm_daz_change(change_id: str, approved: bool) -> dict | None:
+    """ユーザーが確認したシーン変更を実行 (または取り消) し、ReAct を続ける。
+
+    change_id が DAZ の確認待ちでなければ (期限切れ・処理済み・ほかの agent のもの) None。
+    """
+    pending = pending_daz_changes.pop(change_id)
+    if pending is None:
+        return None
+
+    if not approved:
+        return {
+            "tool": DAZ_MODIFY_TOOL,
+            "tool_result": {"applied": False, "script": pending["script"]},
+            "answer": "変更をキャンセルしました。DAZ Studio のシーンは変更していません。",
+        }
+
+    try:
+        result = apply_daz_change(pending["script"], pending["summary"])
+    except Exception as error:  # noqa: BLE001 - 失敗も LLM に返して説明させる
+        result = {"tool_name": DAZ_MODIFY_TOOL, "error": str(error), "error_type": error.__class__.__name__}
+    result = {"approved_by_user": True, **result}
+
+    results = [*pending["results"], result]
+    conversation = [*pending["conversation"], _tool_result_message(pending["tool_call_id"], result)]
+    try:
+        message = call_llm(conversation, tools=DAZ_TOOL_LIST)
+    except RuntimeError as error:
+        fallback = _daz_response("", results, tool=DAZ_MODIFY_TOOL)
+        fallback["answer"] = f"{error}\n\n{fallback['answer']}"
+        return fallback
+    return _run_daz_react(conversation, message, results, last_tool=DAZ_MODIFY_TOOL)

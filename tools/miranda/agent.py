@@ -133,7 +133,7 @@ class MirandaAgent:
     guidance = _build_guidance()
     system_prompt = _build_system_prompt()
 
-    # Coco から見た Miranda (a tool for coco)。Coco の LLM が持つ Miranda 関係のツールはこれだけ。
+    # Coco から見た Miranda (a tool for coco)。Coco の LLM 呼び出しに渡す Miranda 関係のツールはこれだけ。
     # Miranda 自身のツールは MIRANDA_OWN_TOOL_LIST
     tool_spec = {
         "type": "function",
@@ -191,15 +191,15 @@ LIST_MIRANDA_TOOLS_TOOL_SPEC = {
 }
 
 # Miranda 直属の agent (Hideko, Andy, Yukari) のツール定義。
-# Coco の LLM には見せない (Coco は miranda ツールだけを持つ)。/tools で agent を指定したときに使う
+# Coco の LLM 呼び出しには渡さない (Coco は miranda ツールだけを持つ)。/tools で agent を指定したときに使う
 MIRANDA_AGENT_TOOL_LIST = [
     HIDEKO_TOOL_SPEC,
     ANDY_TOOL_SPEC,
     YUKARI_TOOL_SPEC,
 ]
 
-# Miranda 自身 (run_miranda の LLM) に渡すツール。query_razor_edge は Andy のツールなので入れない:
-# 入れると Miranda が Andy を通さずに SQL を自分で書いてしまう (実機で確認)。
+# Miranda の LLM 呼び出し (run_miranda) に渡すツール。query_razor_edge は Andy のツールなので入れない:
+# 入れると LLM が Andy を通さずに SQL を書いてしまう (実機で確認)。
 # get_tweets と wiki_do も同じ理由で入れない (Yukari のツール)
 MIRANDA_OWN_TOOL_LIST = [
     *MIRANDA_AGENT_TOOL_LIST,
@@ -208,7 +208,7 @@ MIRANDA_OWN_TOOL_LIST = [
 
 MIRANDA_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in MIRANDA_OWN_TOOL_LIST}
 
-# 自分で答えを書く agent。Miranda の LLM にまとめ直させず、答えをそのまま返す
+# 答えの文まで返す agent。Miranda のプロンプトで LLM を呼んでまとめ直さず、答えをそのまま返す
 # (実機で毎回 13〜15s かかっていた)。Hideko は disc の JSON を返すので入れない
 MIRANDA_ANSWERING_AGENTS = {"andy", "yukari"}
 
@@ -247,16 +247,21 @@ def _has_tool_mark(request: str, tool_name: str) -> bool:
     return re.search(rf"#{re.escape(tool_name)}(?![A-Za-z0-9_])", request) is not None
 
 
+def marked_tools(agent: str, request: str) -> list[str]:
+    """agent のツールのうち、依頼文に符帳 (`#ツール名`) があるもの。"""
+    return [
+        tool["function"]["name"]
+        for tool in _TOOLS_BY_AGENT[agent]
+        if _has_tool_mark(request, tool["function"]["name"])
+    ]
+
+
 def agents_marked_in_request(agents: list[str], request: str) -> list[str]:
     """/tools で指定された agent のうち、自分のツールの符帳 (`#ツール名`) が依頼文にあるもの。
 
     順番は /tools に書かれた順 (依頼文に出てくる順ではない)。
     """
-    return [
-        agent
-        for agent in agents
-        if any(_has_tool_mark(request, tool["function"]["name"]) for tool in _TOOLS_BY_AGENT[agent])
-    ]
+    return [agent for agent in agents if marked_tools(agent, request)]
 
 
 def format_miranda_tools(tools: list[dict], agent: str | None = None) -> str:
@@ -279,5 +284,6 @@ MIRANDA_TOOL_HANDLERS = {
     "hideko": lambda args: generate_discs(args["text"]),
     "generate_discs": lambda args: generate_discs(args.get("text")),
     "andy": lambda args: andy(args.get("question") or ""),
-    "yukari": lambda args: yukari(args.get("request") or ""),
+    # tools は /tools の符帳で指定されたツール (Routing のときだけ渡る。LLM からは渡らない)
+    "yukari": lambda args: yukari(args.get("request") or "", tools=args.get("tools")),
 }

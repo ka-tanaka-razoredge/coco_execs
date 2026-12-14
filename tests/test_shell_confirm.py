@@ -60,6 +60,7 @@ def test_ask_does_not_run_shell_command_until_confirmed(monkeypatch):
     assert executed == []
     assert result["tool"] == "run_shell"
     assert result["confirmation"]["script"] == "ls -la /var/tmp"
+    assert result["confirmation"]["running_message"] == "Linux (WSL) の bash で実行中..."
     assert "Linux (WSL) の bash" in result["confirmation"]["summary"]
 
     confirmed = coco.confirm(coco.ConfirmRequest(id=result["confirmation"]["id"], approved=True))

@@ -359,7 +359,7 @@ def resource_text(result: dict) -> str:
 
 
 def prompt_messages(result: dict) -> list[dict]:
-    """prompts/get の結果を Coco の LLM に渡せる [{"role", "content": str}] に変換する。
+    """prompts/get の結果を Coco の LLM 呼び出しに渡せる [{"role", "content": str}] に変換する。
 
     text 以外 (画像・埋め込みリソースなど) のコンテンツは今は捨てる。
     """

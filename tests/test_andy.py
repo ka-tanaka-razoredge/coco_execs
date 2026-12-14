@@ -17,7 +17,7 @@ def no_schema(monkeypatch):
 
 def test_registered_as_miranda_tool():
     names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
-    # Coco の LLM には見せず、Miranda の LLM にだけ渡す
+    # Coco の LLM 呼び出しには渡さず、Miranda の LLM 呼び出しにだけ渡す
     assert "andy" not in names
     assert "andy" in miranda.MIRANDA_OWN_TOOL_NAMES
     assert "andy" in miranda.MIRANDA_TOOL_HANDLERS

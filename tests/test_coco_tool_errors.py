@@ -2,7 +2,6 @@ import unittest
 import json
 import requests
 from unittest.mock import patch
-from xmlrpc.client import DateTime
 
 import coco
 from tools.miranda.agent import MirandaAgent
@@ -28,7 +27,7 @@ class MirandaPromptTests(unittest.TestCase):
     def test_razor_edge_tool_has_answer_guidance_and_is_hidden_from_coco(self) -> None:
         names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
 
-        # Andy のツールなので Coco の LLM には見せない
+        # Andy のツールなので Coco の LLM 呼び出しには渡さない
         self.assertNotIn("query_razor_edge", names)
         self.assertIn(
             "Use the returned data to answer the user's question",
@@ -197,13 +196,13 @@ class MirandaTweetsTests(unittest.TestCase):
 class ToolExecutionTests(unittest.TestCase):
     def test_execute_tool_returns_error_payload_for_tool_failure(self) -> None:
         def failing_handler(args):
-            raise ValueError("Only read-only queries are allowed (SELECT / WITH).")
+            raise ValueError("search backend is down")
 
-        with patch.dict(coco.TOOL_HANDLERS, {"query_pc": lambda args: failing_handler(args)}):
-            result = coco.execute_tool("query_pc", {"query": "DROP TABLE users"})
+        with patch.dict(coco.TOOL_HANDLERS, {"web_search": lambda args: failing_handler(args)}):
+            result = coco.execute_tool("web_search", {"query": "news"})
 
-        self.assertEqual(result["tool_name"], "query_pc")
-        self.assertEqual(result["error"], "Only read-only queries are allowed (SELECT / WITH).")
+        self.assertEqual(result["tool_name"], "web_search")
+        self.assertEqual(result["error"], "search backend is down")
         self.assertEqual(result["error_type"], "ValueError")
 
 
@@ -559,11 +558,14 @@ class WikiToolReactTests(unittest.TestCase):
         )
         load_local_knowledge.assert_called_once_with()
 
-    def test_rag_messages_marks_wiki_tools_as_dokuwiki_not_markdown(self) -> None:
+    def test_dokuwiki_markup_rule_is_in_shiki_prompt_not_coco_prompt(self) -> None:
+        from tools.shiki.agent import ShikiAgent
+
         messages = coco.rag_messages("wiki の内容を更新して", [])
 
-        self.assertIn("DokuWiki markup", messages[0]["content"])
-        self.assertIn("not standard Markdown", messages[0]["content"])
+        self.assertNotIn("DokuWiki markup", messages[0]["content"])
+        self.assertIn("DokuWiki 記法", ShikiAgent.system_prompt)
+        self.assertIn("標準の Markdown ではない", ShikiAgent.system_prompt)
 
     def test_rag_messages_compacts_large_knowledge_payloads(self) -> None:
         huge_text = "x" * (coco.RAG_PROMPT_VALUE_LIMIT + 200)
@@ -596,100 +598,6 @@ class WikiToolReactTests(unittest.TestCase):
 
         self.assertIn("DokuWiki", wiki_do["function"]["description"])
         self.assertIn("not standard Markdown", wiki_do["function"]["description"])
-
-    def test_repeats_wiki_tools_until_the_llm_returns_an_answer(self) -> None:
-        search_call = {
-            "id": "call-1",
-            "function": {
-                "name": "search_wiki_it",
-                "arguments": '{"keyword": "docker"}',
-            },
-        }
-        page_call = {
-            "id": "call-2",
-            "function": {
-                "name": "get_wiki_it_page",
-                "arguments": '{"page": "infra:docker"}',
-            },
-        }
-        initial_message = {"role": "assistant", "tool_calls": [search_call]}
-        follow_up = {
-            "choices": [{"message": {"role": "assistant", "tool_calls": [page_call]}}]
-        }
-        final_response = {
-            "choices": [{"message": {"role": "assistant", "content": "Final wiki answer"}}]
-        }
-
-        with (
-            patch("coco.execute_tool", side_effect=[[{"id": "infra:docker"}], "Docker page"]) as execute_tool,
-            patch("coco.call_llm", side_effect=[follow_up, final_response]) as call_llm,
-        ):
-            answer, results = coco.run_shiki_react(
-                [{"role": "user", "content": "docker のページを見つけて"}],
-                initial_message,
-            )
-
-        self.assertEqual(answer, "Final wiki answer")
-        self.assertEqual(results, [[{"id": "infra:docker"}], "Docker page"])
-        self.assertEqual(execute_tool.call_count, 2)
-        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
-        self.assertEqual(call_llm.call_args_list[1].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
-
-    def test_wiki_tool_react_serializes_xmlrpc_datetime_results(self) -> None:
-        tool_call = {
-            "id": "call-1",
-            "function": {
-                "name": "get_wiki_it_page",
-                "arguments": '{"page": "start"}',
-            },
-        }
-        initial_message = {"role": "assistant", "tool_calls": [tool_call]}
-        final_response = {
-            "choices": [{"message": {"role": "assistant", "content": "done"}}]
-        }
-
-        with (
-            patch("coco.execute_tool", return_value={"updated": DateTime("20260908T120000")}) as execute_tool,
-            patch("coco.call_llm", return_value=final_response) as call_llm,
-        ):
-            answer, results = coco.run_shiki_react(
-                [{"role": "user", "content": "start を見て"}],
-                initial_message,
-            )
-
-        self.assertEqual(answer, "done")
-        self.assertEqual(results, [{"updated": DateTime("20260908T120000")}])
-        execute_tool.assert_called_once()
-        self.assertEqual(call_llm.call_args_list[0].kwargs["tools"], coco.SHIKI_REACT_TOOL_LIST)
-
-    def test_wiki_tool_react_compacts_large_tool_results_before_llm_roundtrip(self) -> None:
-        large_page = "page-" + ("x" * (coco.TOOL_PROMPT_VALUE_LIMIT + 500))
-        tool_call = {
-            "id": "call-1",
-            "function": {
-                "name": "get_wiki_it_page",
-                "arguments": '{"page": "start"}',
-            },
-        }
-        initial_message = {"role": "assistant", "tool_calls": [tool_call]}
-        final_response = {
-            "choices": [{"message": {"role": "assistant", "content": "done"}}]
-        }
-
-        with (
-            patch("coco.execute_tool", return_value=large_page),
-            patch("coco.call_llm", return_value=final_response) as call_llm,
-        ):
-            answer, results = coco.run_shiki_react(
-                [{"role": "user", "content": "start を見て"}],
-                initial_message,
-            )
-
-        self.assertEqual(answer, "done")
-        self.assertEqual(results, [large_page])
-        tool_message = call_llm.call_args_list[0].args[0][-1]
-        self.assertLessEqual(len(tool_message["content"]), coco.TOOL_PROMPT_CHAR_LIMIT + 500)
-        self.assertIn("…", tool_message["content"])
 
     def test_call_llm_retries_with_compacted_context_on_context_size_error(self) -> None:
         error_response = unittest.mock.Mock()

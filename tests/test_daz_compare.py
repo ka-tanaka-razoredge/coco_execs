@@ -106,8 +106,8 @@ class DazCompareTests(unittest.TestCase):
 
     def test_tool_is_registered_and_response_carries_image(self):
         self.assertIn("compare_with_daz_capture", agent.DAZ_TOOL_NAMES)
-        self.assertIn("compare_with_daz_capture", coco.TOOL_HANDLERS)
-        response = coco._daz_response("ok", [{"image_url": "/api/generated?path=generated/a.png"}])
+        self.assertIn("compare_with_daz_capture", agent.DAZ_TOOL_HANDLERS)
+        response = agent._daz_response("ok", [{"image_url": "/api/generated?path=generated/a.png"}])
         self.assertEqual(response["imageUrl"], "/api/generated?path=generated/a.png")
 
 

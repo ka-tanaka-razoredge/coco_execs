@@ -142,8 +142,10 @@ class FlowTests(unittest.TestCase):
 
         tool_call = call(POSE_IMAGE_TOOL_NAME, {"image_path": "/x/uploads/a.png"})
         with (
-            patch("coco.call_llm", side_effect=[llm_reply(tool_call=tool_call)]) as llm,
-            patch.dict(coco.TOOL_HANDLERS, {POSE_IMAGE_TOOL_NAME: lambda args: (_ for _ in ()).throw(DazUserMessage("人物を検出できませんでした"))}),
+            patch("coco.retrieve_knowledge", return_value=[]),
+            patch("coco.call_llm", side_effect=[llm_reply(tool_call=call("daz", {"request": "x"}))]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply(tool_call=tool_call)["choices"][0]["message"]]) as llm,
+            patch.dict(agent.DAZ_TOOL_HANDLERS, {POSE_IMAGE_TOOL_NAME: lambda args: (_ for _ in ()).throw(DazUserMessage("人物を検出できませんでした"))}),
         ):
             result = coco.ask(coco.AskRequest(query="このポーズにして"))
         self.assertEqual(result["answer"], "人物を検出できませんでした")
@@ -152,7 +154,9 @@ class FlowTests(unittest.TestCase):
     def test_description_waits_for_confirmation(self):
         tool_call = call(POSE_TEXT_TOOL_NAME, {"segments": {"upper_arm_l": "up", "upper_arm_r": "up"}})
         with (
-            patch("coco.call_llm", side_effect=[llm_reply(tool_call=tool_call)]),
+            patch("coco.retrieve_knowledge", return_value=[]),
+            patch("coco.call_llm", side_effect=[llm_reply(tool_call=call("daz", {"request": "x"}))]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply(tool_call=tool_call)["choices"][0]["message"]]),
             patch("tools.daz.agent.execute_daz_script") as daz,
         ):
             proposed = coco.ask(coco.AskRequest(query="両腕を上げて"))

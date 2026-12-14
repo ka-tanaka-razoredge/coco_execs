@@ -24,7 +24,7 @@ handler: tools
 - 最初の応答でツールを呼ばなかったときは、1 回だけ呼ぶよう促して再試行する
 - 指定外のツールを呼ぼうとしたときは実行せず、エラーを LLM に返して指定ツールでやり直させる
 - 最大 `TOOLS_COMMAND_MAX_STEPS` 回までツールを実行する
-- DAZ のツールを呼んだら DAZ の処理 (シーン変更はユーザー確認あり) に引き継ぐ
+- `daz` (DAZ agent) を呼んだら、依頼文をそのまま DAZ agent に渡し、その答え (シーン変更の確認画面を含む) をそのまま返す。`/tools daz <依頼文>` だけのとき (`/tools shiki <依頼文>` も同じ) は、Coco のプロンプトで LLM を呼ぶ段を省く
 - `generate_image` はふだんと同じくバックグラウンドで生成する
 - 存在しないツール名を指定したときは LLM を呼ばず、使えるツール名の一覧を返す
 - ツール名を指定しなかったとき (`/tools` だけ、または `/tools 今日の天気` のように依頼文だけ) も LLM を呼ばず、使い方と使えるツール名の一覧を返す
@@ -32,12 +32,13 @@ handler: tools
 
 ## Miranda 直属の agent を指定したとき (Routing)
 
-指定したツールがすべて Miranda 直属の agent (`hideko`, `andy`, `yukari`) のときは、Coco の LLM を挟まず、コードで担当を振り分ける (Anthropic "Building effective agents" の Routing。Workflow)。
+指定したツールがすべて Miranda 直属の agent (`hideko`, `andy`, `yukari`) のときは、Coco のプロンプトで LLM を呼ばず、コードで担当を振り分ける (Anthropic "Building effective agents" の Routing。Workflow)。`/tools miranda, yukari ...` のように `miranda` を併記しても、`miranda` を外して同じ Routing にする (`miranda` だけのときは従来どおり Miranda に依頼文を渡す)。
 
 - 符帳: 依頼文の中でツール名の前に `#` を付ける (`#generate_discs`, `#query_razor_edge`, `#get_tweets`, `#wiki_do`)
   - 例: `/tools yukari #get_tweets 大谷のツイートを探して`
   - 例: `/tools andy, yukari #query_razor_edge sailing_ships の件数と、#wiki_do Do の手順ページ`
 - 符帳のツールを持つ agent が担当。照合するのは指定した agent のツールだけ
+- 符帳はツールの指定でもある。agent の LLM 呼び出しには符帳で指定したツールだけを渡す (`#wiki_do` なら Yukari は `get_tweets` を使えない。いまツールを絞れるのは Yukari だけで、Andy・Hideko はツールが1つなので同じ)
 - 複数の agent が当たったら、`/tools` に書いた順に呼ぶ。各 agent には依頼文をそのまま (`#` も付けたまま) 渡し、答えを「Andy: …」のように並べて返す
-- どの符帳もないとき (`#` のないツール名や「ツイート」のような自然な言い方だけのときも) は、指定した agent だけを持たせた Miranda の LLM に任せる
+- どの符帳もないとき (`#` のないツール名や「ツイート」のような自然な言い方だけのときも) は、指定した agent だけをツールとして渡した Miranda の LLM 呼び出しに任せる
 - 各 agent のツールは `list_miranda_tools(agent)` の一覧と同じ (Hideko: `generate_discs`、Andy: `query_razor_edge`、Yukari: `get_tweets`, `wiki_do`)

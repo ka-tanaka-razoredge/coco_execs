@@ -8,7 +8,7 @@ from tools.miranda import agent as miranda
 
 def no_coco_llm(monkeypatch):
     def fail(*args, **kwargs):
-        raise AssertionError("Coco's LLM must not be called")
+        raise AssertionError("Coco must not call the LLM")
 
     monkeypatch.setattr(coco, "call_llm", fail)
 
@@ -25,7 +25,7 @@ def test_hideko_has_its_own_tool():
     names = [tool["name"] for tool in miranda.list_miranda_tools("hideko")]
     assert names == ["generate_discs"]
     assert "generate_discs" not in [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]  # Coco には見せない
-    assert "generate_discs" not in miranda.MIRANDA_OWN_TOOL_NAMES  # Miranda の LLM には渡さない
+    assert "generate_discs" not in miranda.MIRANDA_OWN_TOOL_NAMES  # Miranda の LLM 呼び出しには渡さない
     assert "generate_discs" in coco.TOOL_HANDLERS
 
 
@@ -48,10 +48,66 @@ def test_single_marked_agent_gets_request_as_is(monkeypatch):
 
     result = coco.run_tools_skill("/tools andy, yukari #get_tweets 大谷のツイート")
 
-    assert calls == [("yukari", {"request": "#get_tweets 大谷のツイート"})]
+    assert calls == [("yukari", {"request": "#get_tweets 大谷のツイート", "tools": ["get_tweets"]})]
     assert result["answer"] == "yukari answer"
     assert result["tools"] == ["andy", "yukari"]
     assert result["tool"] == "yukari"
+
+
+def test_miranda_with_agents_is_routed_to_the_agents(monkeypatch):
+    no_coco_llm(monkeypatch)
+    calls = []
+    fake_agents(monkeypatch, calls)
+
+    result = coco.run_tools_skill("/tools miranda, yukari #wiki_do Brief about Hand")
+
+    assert calls == [("yukari", {"request": "#wiki_do Brief about Hand", "tools": ["wiki_do"]})]
+    assert result["answer"] == "yukari answer"
+    assert result["tools"] == ["yukari"]
+
+
+def test_yukari_is_given_only_the_marked_tool(monkeypatch):
+    from tools.miranda.tools.yukari import agent as yukari
+
+    seen_tools = []
+
+    def fake_call_llm(messages, tools=None):
+        seen_tools.append([tool["function"]["name"] for tool in tools or []])
+        if len(seen_tools) == 1:
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_tweets", "arguments": json.dumps({"keyword": "Hand"})},
+                    }
+                ],
+            }
+        return {"content": "wiki で探します。"}
+
+    monkeypatch.setattr(yukari, "call_llm", fake_call_llm)
+    monkeypatch.setattr(yukari, "get_tweets", lambda **_: (_ for _ in ()).throw(AssertionError("called")))
+
+    result = yukari.yukari("#wiki_do Brief about Hand", tools=["wiki_do"])
+
+    assert seen_tools[0] == ["wiki_do"]
+    assert result["tool_results"][0]["result"] == {"error": "only these tools may be used: wiki_do"}
+
+
+def test_missing_wiki_page_is_an_error_that_asks_for_search(monkeypatch):
+    from tools.miranda.tools.yukari import agent as yukari
+
+    class FakeWiki:
+        def get_page(self, page):
+            return ""
+
+    monkeypatch.setattr(yukari, "get_wiki_do", lambda: FakeWiki())
+
+    result = yukari.run_tool("wiki_do", {"action": "get_page", "page": "Hand"})
+
+    assert "page 'Hand' not found" in result["error"]
+    assert "action=search" in result["error"]
 
 
 def test_multiple_marked_agents_are_called_in_tools_order(monkeypatch):
@@ -63,9 +119,9 @@ def test_multiple_marked_agents_are_called_in_tools_order(monkeypatch):
     result = coco.run_tools_skill(f"/tools yukari, hideko, andy {request}")
 
     assert calls == [
-        ("yukari", {"request": request}),
-        ("hideko", {"text": request}),
-        ("andy", {"question": request}),
+        ("yukari", {"request": request, "tools": ["wiki_do"]}),
+        ("hideko", {"text": request, "tools": ["generate_discs"]}),
+        ("andy", {"question": request, "tools": ["query_razor_edge"]}),
     ]
     assert result["answer"] == (
         "Yukari:\nyukari answer\n\n"

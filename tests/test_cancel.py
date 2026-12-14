@@ -14,10 +14,10 @@ def llm_reply(content: str = "", tool_call: dict | None = None) -> dict:
     return {"choices": [{"message": message}]}
 
 
-QUERY_PC_CALL = {
+WEB_SEARCH_CALL = {
     "id": "call_1",
     "type": "function",
-    "function": {"name": "query_pc", "arguments": '{"query": "SELECT 1"}'},
+    "function": {"name": "web_search", "arguments": '{"query": "news"}'},
 }
 
 
@@ -45,13 +45,13 @@ def test_cancel_during_llm_call_skips_the_tool():
 
     def reply_after_stop(messages, tools=None):
         coco.cancel(coco.CancelRequest(request_id="r2"))
-        return llm_reply(tool_call=QUERY_PC_CALL)
+        return llm_reply(tool_call=WEB_SEARCH_CALL)
 
     with (
-        patch.dict(coco.TOOL_HANDLERS, {"query_pc": handler}),
+        patch.dict(coco.TOOL_HANDLERS, {"web_search": handler}),
         patch("coco._call_llm", side_effect=reply_after_stop) as llm,
     ):
-        result = coco.ask(coco.AskRequest(query="PC を調べて", request_id="r2"))
+        result = coco.ask(coco.AskRequest(query="ニュースを調べて", request_id="r2"))
 
     assert result["cancelled"] is True
     handler.assert_not_called()

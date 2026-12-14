@@ -20,7 +20,7 @@ f"Miranda agent guidance: {MirandaAgent.system_prompt} "
 
 **2. `tool_spec`：LLM に渡すツール定義（`miranda` ツール）になる**
 
-> 2026-12-13 (2): Coco の LLM に見せる Miranda 関係のツールを `miranda` だけにしました。Hideko / Andy / Yukari とそのツールは Coco の `LLM_TOOL_LIST` に入りません。`run_wiki_tool_react()` と coco.py 側の `MIRANDA_TOOL_LIST` は廃止し、Coco が `miranda` を呼んだら Miranda の答えをまとめ直さずに返します (`_run_miranda_route`)。
+> 2026-12-13 (2): Coco の LLM 呼び出しに渡す Miranda 関係のツールを `miranda` だけにしました。Hideko / Andy / Yukari とそのツールは Coco の `LLM_TOOL_LIST` に入りません。`run_wiki_tool_react()` と coco.py 側の `MIRANDA_TOOL_LIST` は廃止し、Coco が `miranda` を呼んだら Miranda の答えをまとめ直さずに返します (`_run_miranda_route`)。
 >
 > 2026-12-13: `tool_spec`(`miranda` ツール = `wiki_do` の別名)は廃止しました。wiki_do のツール定義は `tools/miranda/tools/wiki_do.py` の `TOOL_SPEC` に移り、`MIRANDA_TOOL_LIST` の先頭に入っています。以下は廃止前の記録です。
 - [agent.py:176-180](coco_execs/tools/miranda/agent.py#L176-L180) の `MIRANDA_TOOL_LIST` に、`query_razor_edge` と `get_tweets` と一緒に入ります。

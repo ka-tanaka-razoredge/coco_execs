@@ -183,21 +183,48 @@ def test_no_tool_name_lists_available_tools(monkeypatch):
         assert "web_search" in result["answer"].split("使えるツール:")[1]
 
 
-def test_daz_tool_hands_off_to_daz_flow(monkeypatch):
+def test_tool_list_has_cards_for_every_available_tool(monkeypatch):
+    monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
+    available = coco._available_tool_lists()
+    direct_agents = ["miranda", "shiki", "sitri", "kyoko", "daz"]
+    descendant_agents = ["hideko", "andy", "yukari"]
+
+    for query in ("/tools", "/tools web_search, nope 何か"):
+        result = coco.ask(coco.AskRequest(query=query))
+        # 3 段: Coco 直属の agent (この順) / Coco のツール (名前順) / 孫以下の agent
+        assert [card["name"] for card in result["agent_cards"]] == direct_agents
+        assert [card["name"] for card in result["tool_cards"]] == sorted(
+            name for name in available if name not in direct_agents + descendant_agents
+        )
+        assert [card["name"] for card in result["descendant_cards"]] == descendant_agents
+        miranda = result["agent_cards"][0]
+        assert miranda["description"] == available["miranda"]["function"]["description"]
+
+
+def test_usage_without_list_has_no_cards(monkeypatch):
+    monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
+
+    result = coco.ask(coco.AskRequest(query="/tools web_search"))
+
+    for key in coco.TOOL_CARD_GROUPS:
+        assert key not in result
+
+
+def test_daz_tool_hands_off_to_daz_agent(monkeypatch):
     no_rag(monkeypatch)
     monkeypatch.setattr(
-        coco, "call_llm", lambda messages, tools=None: tool_call_message("get_daz_scene_info", {})
+        coco, "call_llm", lambda messages, tools=None: tool_call_message("daz", {"request": "rewritten"})
     )
     handed = []
 
-    def fake_daz(conversation, message, results=None, **kwargs):
-        handed.append(message)
+    def fake_daz(request):
+        handed.append(request)
         return {"tool": "get_daz_scene_info", "answer": "ノードは 3 個です"}
 
-    monkeypatch.setattr(coco, "run_daz_react", fake_daz)
+    monkeypatch.setattr(coco, "run_daz", fake_daz)
 
-    result = coco.ask(coco.AskRequest(query="/tools get_daz_scene_info シーンを見て"))
+    result = coco.ask(coco.AskRequest(query="/tools daz, web_search シーンを見て"))
 
     assert result["answer"] == "ノードは 3 個です"
     assert result["skill"] == "tools"
-    assert handed
+    assert handed == ["シーンを見て"]

@@ -79,7 +79,8 @@ class PosePresetTests(unittest.TestCase):
     def test_preset_waits_for_confirmation_then_runs_with_undo(self):
         pose = call(POSE_TEXT_TOOL_NAME, {"preset": "arms_crossed"})
         with (
-            patch("coco.call_llm", side_effect=[llm_reply(tool_call=pose)]),
+            patch("coco.call_llm", side_effect=[llm_reply(tool_call=call("daz", {"request": "x"}))]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply(tool_call=pose)["choices"][0]["message"]]),
             patch("tools.daz.agent.execute_daz_script") as daz,
         ):
             proposed = coco.ask(coco.AskRequest(query="G8Fに腕組みposeをとらせてください"))
@@ -88,7 +89,7 @@ class PosePresetTests(unittest.TestCase):
 
         result = {"figure": "Genesis 8 Female", "applied": [], "missing": []}
         with (
-            patch("coco.call_llm", side_effect=[llm_reply("腕組みにしました")]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply("腕組みにしました")["choices"][0]["message"]]),
             patch("tools.daz.agent.execute_daz_script", return_value={"success": True, "result": result}) as daz,
         ):
             applied = coco.confirm(coco.ConfirmRequest(id=proposed["confirmation"]["id"], approved=True))

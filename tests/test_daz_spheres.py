@@ -78,7 +78,8 @@ class SphereMarkerTests(unittest.TestCase):
     def test_sphere_tool_waits_for_confirmation_then_runs_with_undo(self):
         sphere = call(SPHERE_TOOL_NAME, {})
         with (
-            patch("coco.call_llm", side_effect=[llm_reply(tool_call=sphere)]),
+            patch("coco.call_llm", side_effect=[llm_reply(tool_call=call("daz", {"request": "x"}))]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply(tool_call=sphere)["choices"][0]["message"]]),
             patch("tools.daz.agent.execute_daz_script") as daz,
         ):
             proposed = coco.ask(coco.AskRequest(query="TM の球Nodeを作って"))
@@ -88,7 +89,7 @@ class SphereMarkerTests(unittest.TestCase):
 
         result = {"diameter": 1.3, "jobs": [{"prefix": "TM_SL", "done": 4, "maxPosDelta": 0}]}
         with (
-            patch("coco.call_llm", side_effect=[llm_reply("4 個付けました")]),
+            patch("tools.daz.agent.call_llm", side_effect=[llm_reply("4 個付けました")["choices"][0]["message"]]),
             patch("tools.daz.agent.execute_daz_script", return_value={"success": True, "result": result}) as daz,
         ):
             applied = coco.confirm(coco.ConfirmRequest(id=confirmation["id"], approved=True))

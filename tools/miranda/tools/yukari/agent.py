@@ -35,7 +35,7 @@ MAX_STEPS = 4
 # LLM に見せるツール結果の上限 (文字数)。tweets は 100 件で大きくなる
 RESULT_CHAR_LIMIT = 6000
 
-# Yukari 自身 (yukari() の LLM) に渡すツール
+# Yukari の LLM 呼び出し (yukari()) に渡すツール
 YUKARI_OWN_TOOL_LIST = [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC]
 YUKARI_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in YUKARI_OWN_TOOL_LIST}
 
@@ -114,7 +114,16 @@ def handle_wiki_do(args: dict):
     if action == "get_page":
         if not args.get("page"):
             raise ValueError("page is required when action=get_page")
-        return get_wiki_do().get_page(args["page"])
+        text = get_wiki_do().get_page(args["page"])
+        if not text or not str(text).strip():
+            # DokuWiki はないページに空文字を返す。空のまま LLM に返すと LocalAI が 500 を返したり、
+            # LLM が中身のない答えを書いたりする (実機で確認) ので、エラーにして search を促す
+            raise ValueError(
+                f"page '{args['page']}' not found. Page names are lowercase ids such as "
+                "'hand.index'; use action=search with a keyword to find the page name, "
+                "then action=get_page with that id."
+            )
+        return text
     if action == "list_pages":
         return get_wiki_do().list_pages()
     if action == "search":
@@ -191,10 +200,19 @@ def _parse_arguments(tool_call: dict) -> dict:
 
 # ---------- 公開関数 ----------
 
-def yukari(request: str) -> dict:
-    """tweets や DokuWiki Do についての依頼に答える。答えと、呼んだツールの結果 (そのまま) を返す。"""
+def yukari(request: str, tools: list[str] | None = None) -> dict:
+    """tweets や DokuWiki Do についての依頼に答える。答えと、呼んだツールの結果 (そのまま) を返す。
+
+    tools を渡すと (/tools の符帳 `#wiki_do` などで指定されたとき)、LLM に渡すツールをそれだけに絞る。
+    """
     if not isinstance(request, str) or not request.strip():
         raise ValueError("request is required")
+    own_tools = YUKARI_OWN_TOOL_LIST
+    if tools:
+        own_tools = [tool for tool in YUKARI_OWN_TOOL_LIST if tool["function"]["name"] in tools]
+        if not own_tools:
+            raise ValueError(f"tools must be some of: {', '.join(sorted(YUKARI_OWN_TOOL_NAMES))}")
+    own_tool_names = {tool["function"]["name"] for tool in own_tools}
 
     messages = [
         {"role": "system", "content": build_system_prompt()},
@@ -203,8 +221,8 @@ def yukari(request: str) -> dict:
     tool_results = []
     for step in range(MAX_STEPS):
         # 最後の回はツールを渡さず、ここまでの結果で答えさせる
-        tools = YUKARI_OWN_TOOL_LIST if step < MAX_STEPS - 1 else None
-        message = call_llm(messages, tools=tools)
+        step_tools = own_tools if step < MAX_STEPS - 1 else None
+        message = call_llm(messages, tools=step_tools)
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             return {"answer": (message.get("content") or "").strip(), "tool_results": tool_results}
@@ -212,7 +230,11 @@ def yukari(request: str) -> dict:
         tool_call = tool_calls[0]
         name = tool_call.get("function", {}).get("name", "")
         args = _parse_arguments(tool_call)
-        result = run_tool(name, args)
+        if name in YUKARI_OWN_TOOL_NAMES and name not in own_tool_names:
+            # tools で絞ったのに渡していないツールを呼ばれたときは実行せず、エラーを見せて直させる
+            result = {"error": f"only these tools may be used: {', '.join(sorted(own_tool_names))}"}
+        else:
+            result = run_tool(name, args)
         tool_results.append({"tool": name, "arguments": args, "result": result})
         messages += [
             {"role": "assistant", "content": message.get("content") or "", "tool_calls": [tool_call]},

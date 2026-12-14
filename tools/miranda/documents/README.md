@@ -15,21 +15,21 @@ coco.py から呼ばれる、Hideko・DokuWiki(Do)・Database razoredge との n
 
 ## tools
 
-Coco の LLM が持つ Miranda 関係のツールは `miranda` だけ。Coco は依頼文を Miranda に渡し、Miranda の答えをまとめ直さずに返す。下の表のツールはどれも Coco の LLM には見せない(`hideko`・`andy`・`yukari` は `/tools` でだけ指定できる)。
+Coco の LLM 呼び出しに渡す Miranda 関係のツールは `miranda` だけ。Coco は依頼文を Miranda に渡し、Miranda の答えをまとめ直さずに返す。下の表のツールはどれも Coco の LLM 呼び出しには渡さない(`hideko`・`andy`・`yukari` は `/tools` でだけ指定できる)。
 
 | ツール | 対象 |
 | --- | --- |
-| `query_razor_edge` | Database razoredge(read-only SQL)。Andy のツール(`andy/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
+| `query_razor_edge` | Database razoredge(read-only SQL)。Andy のツール(`andy/tools/`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 | `hideko` | Hideko(自然言語 → SailingShip JSON) |
-| `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda 自身の LLM にも Coco の LLM にも渡さない |
+| `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 | `andy` | Andy(自然言語の質問 → read-only SQL → 結果から回答)。Database razoredge の担当 |
 | `yukari` | Yukari(依頼 → `get_tweets` / `wiki_do` を呼ぶ → 結果から回答)。tweets と DokuWiki(Do)の担当 |
-| `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
-| `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda 自身の LLM にも Coco の LLM にも渡さない |
+| `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
+| `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 
 ## /tools による Routing
 
-`/tools hideko, andy, yukari <依頼文>` のように直属の agent を指定すると、依頼文の符帳 `#ツール名` で担当をコードが決める(Workflow の Routing)。当たった agent は `/tools` に書いた順に呼び、符帳がなければ指定した agent だけを持たせた Miranda の LLM に任せる。詳細は `.coco/skills/tools/SKILL.md`。
+`/tools hideko, andy, yukari <依頼文>` のように直属の agent を指定すると、依頼文の符帳 `#ツール名` で担当をコードが決める(Workflow の Routing)。当たった agent は `/tools` に書いた順に呼び、符帳がなければ指定した agent だけをツールとして渡した Miranda の LLM 呼び出しに任せる。詳細は `.coco/skills/tools/SKILL.md`。
 
 ## Database razoredge の担当の分け方
 
