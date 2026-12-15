@@ -42,3 +42,20 @@ handler: tools
 - 複数の agent が当たったら、`/tools` に書いた順に呼ぶ。各 agent には依頼文をそのまま (`#` も付けたまま) 渡し、答えを「Andy: …」のように並べて返す
 - どの符帳もないとき (`#` のないツール名や「ツイート」のような自然な言い方だけのときも) は、指定した agent だけをツールとして渡した Miranda の LLM 呼び出しに任せる
 - 各 agent のツールは `list_miranda_tools(agent)` の一覧と同じ (Hideko: `generate_discs`、Andy: `query_razor_edge`、Yukari: `get_tweets`, `wiki_do`)
+
+## Sitri (`/tools sitri <依頼文>`)
+
+Sitri を使えるのは `/tools sitri <依頼文>` (sitri だけを指定) のときだけ。Coco の LLM が sitri を選んだときや、`/tools sitri, web_search ...` のようにほかのツールと併記したときは、Sitri の LLM を呼ばず「`/tools sitri <依頼>` と指定してください」という案内を返す。
+
+- 符帳なし: `configurations/KNOWLEDGE_MODE.md` + `configurations/knowledge/` だけを渡し、ツールなしで LLM を 1 回呼んで答える。Database pc は調べない。knowledge に無ければ「knowledge にありません」と答える
+  - 例: `/tools sitri りんごはどこ?`
+- 符帳 `#query_pc` あり: `SITRI.md` + `rules/` + `knowledge/` を渡し、`query_pc` で Database pc を調べる ReAct で答える
+  - 例: `/tools sitri #query_pc PC の一覧`
+
+## Kyoko と Nabiki (`/tools kyoko <依頼文>`, `/tools nabiki <依頼文>`)
+
+- `/tools kyoko <依頼文>`: Coco のプロンプトで LLM を呼ばず、依頼文をそのまま Kyoko に渡す。Kyoko は `query_real_map` で Database real_map を調べるか、財務の質問なら配下の Nabiki に聞いて答える
+  - 例: `/tools kyoko タグの一覧`
+- `/tools nabiki <依頼文>`: Kyoko を通さず、依頼文をそのまま Nabiki (財務) に渡す。Nabiki はいまツールを持たず、knowledge (Order Book の URL など) から答える
+  - 例: `/tools nabiki ドル円の Order Book`
+- Nabiki は Coco の LLM 呼び出しには渡さない。`/tools` の一覧では孫以下の agent の段 (Miranda 直属の agent の後) に出る

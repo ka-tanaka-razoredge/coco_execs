@@ -13,7 +13,7 @@ import uuid
 import requests
 
 from llm_masking import Masker
-from tools.sitri.helpers.configuration_loader import build_system_prompt
+from tools.sitri.helpers.configuration_loader import build_knowledge_prompt, build_system_prompt
 from tools.sitri.tools.query_pc import call_pc
 
 
@@ -67,6 +67,14 @@ SITRI_OWN_TOOL_LIST = [
 SITRI_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in SITRI_OWN_TOOL_LIST}
 
 
+def has_tool_mark(request: str) -> bool:
+    """依頼文に Sitri のツールの符帳 (`#query_pc`) があるか。`#query_pc2` のように名前が続くものは別物とみなす。"""
+    return any(
+        re.search(rf"#{re.escape(name)}(?![A-Za-z0-9_])", request) is not None
+        for name in SITRI_OWN_TOOL_NAMES
+    )
+
+
 def _required(args: dict, name: str) -> str:
     value = args.get(name)
     if not isinstance(value, str) or not value.strip():
@@ -95,8 +103,11 @@ def run_sitri_tool(tool_name: str, args: dict):
 
 class SitriAgent:
     name = "sitri"
-    # 本文は configurations/ (SITRI.md, rules/, knowledge/) から作る。Sitri の LLM 呼び出しにだけ渡す
+    # 本文は configurations/ から作る。Sitri の LLM 呼び出しにだけ渡す
+    # Database pc を調べるとき (#query_pc): SITRI.md, rules/, knowledge/
     system_prompt = build_system_prompt()
+    # ツールの指定がないとき: KNOWLEDGE_MODE.md, knowledge/
+    knowledge_prompt = build_knowledge_prompt()
 
     tool_spec = {
         "type": "function",
@@ -119,6 +130,25 @@ class SitriAgent:
 
 SITRI_AGENT_TOOL = SitriAgent.tool_spec
 SITRI_AGENT_TOOL_NAME = SitriAgent.name
+
+# Sitri を使えるのは `/tools sitri <依頼>` だけ。それ以外 (Coco の LLM が選んだときなど) はこの文を返す
+SITRI_TOOLS_COMMAND_ONLY_MESSAGE = (
+    "Sitri を使うには `/tools sitri <依頼>` と指定してください。"
+    "Database pc を調べるときは依頼文に `#query_pc` を付けてください。"
+)
+KNOWLEDGE_NOT_FOUND_MESSAGE = (
+    "knowledge にありません。Database pc を調べるときは依頼文に #query_pc を付けてください。"
+)
+
+
+def sitri_tools_command_only() -> dict:
+    """/tools sitri 以外から呼ばれたときの答え (Sitri の LLM は呼ばない)。"""
+    return {
+        "tool": SITRI_AGENT_TOOL_NAME,
+        "tool_result": None,
+        "tool_results": [],
+        "answer": SITRI_TOOLS_COMMAND_ONLY_MESSAGE,
+    }
 
 
 # ---------- LocalAI の呼び出し ----------
@@ -210,10 +240,34 @@ def _response(answer: str, results: list) -> dict:
 
 
 def run_sitri(request: str) -> dict:
-    """sitri ツール: Sitri のプロンプトと Sitri のツールで ReAct を回し、Database pc についての依頼に答える。"""
+    """sitri ツール (`/tools sitri <依頼>`)。
+
+    - 符帳 `#query_pc` なし: knowledge だけで答える (LLM を 1 回、ツールなしで呼ぶ。Database pc は調べない)
+    - 符帳 `#query_pc` あり: Sitri のプロンプトと Sitri のツールで ReAct を回し、Database pc を調べて答える
+    """
     if not isinstance(request, str) or not request.strip():
         raise ValueError("request is required")
+    if not has_tool_mark(request):
+        return _answer_from_knowledge(request.strip())
+    return _run_query_pc_react(request.strip())
 
+
+def _answer_from_knowledge(request: str) -> dict:
+    messages = [
+        {"role": "system", "content": SitriAgent.knowledge_prompt},
+        {"role": "user", "content": request},
+    ]
+    try:
+        message = call_llm(messages)
+    except RuntimeError as error:
+        return _response(str(error), [])
+    if message.get("tool_calls"):
+        # ツールは渡していないが、本文に JSON でツール呼び出しを書かれたとき (recover_text_tool_call が拾う)
+        return _response(KNOWLEDGE_NOT_FOUND_MESSAGE, [])
+    return _response((message.get("content") or "").strip() or KNOWLEDGE_NOT_FOUND_MESSAGE, [])
+
+
+def _run_query_pc_react(request: str) -> dict:
     messages = [
         {"role": "system", "content": SitriAgent.system_prompt},
         {"role": "user", "content": request.strip()},

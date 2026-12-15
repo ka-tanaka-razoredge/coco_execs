@@ -42,6 +42,33 @@ class RootMarkdownKnowledgeTests(unittest.TestCase):
         (self.knowledge_dir / "learned" / "x.md").write_text("learned\n", encoding="utf-8")
         self.assertEqual(coco.load_root_markdown_knowledge(), [])
 
+    def test_root_txt_and_html_are_read(self) -> None:
+        (self.knowledge_dir / "note.txt").write_text("テキストのメモ\n", encoding="utf-8")
+        (self.knowledge_dir / "page.html").write_text(
+            "<html><head><style>p{color:red}</style><script>var x;</script></head>"
+            "<body><h2>見出し</h2><p>本文 &amp; 説明</p></body></html>",
+            encoding="utf-8",
+        )
+        (self.knowledge_dir / "ignored.json").write_text("{}", encoding="utf-8")
+        contents = {doc["_source"]: doc["content"] for doc in coco.load_root_markdown_knowledge()}
+        self.assertEqual(
+            contents,
+            {"knowledge/note.txt": "テキストのメモ", "knowledge/page.html": "[見出し] 本文 & 説明"},
+        )
+
+    def test_tool_knowledge_text_files_are_read_recursively(self) -> None:
+        tool_dir = Path(self.directory.name) / "tool" / "knowledge"
+        (tool_dir / "sub").mkdir(parents=True)
+        (tool_dir / "a.md").write_text("# 電気代\ntepco\n", encoding="utf-8")
+        (tool_dir / "sub" / "b.txt").write_text("txt\n", encoding="utf-8")
+        (tool_dir / "sub" / "c.html").write_text("<p>html</p>", encoding="utf-8")
+        (tool_dir / "d.yaml").write_text("x: 1\n", encoding="utf-8")
+        with patch.object(coco, "_tool_knowledge_dirs", return_value=(tool_dir,)):
+            contents = sorted(doc["content"] for doc in coco.load_tool_text_knowledge())
+            self.assertEqual(contents, ["[電気代] tepco", "html", "txt"])
+            scored = coco.score_knowledge("電気代 tepco", coco.load_local_knowledge())
+        self.assertIn("[電気代] tepco", [doc.get("content") for doc in scored])
+
     def test_reloads_after_store(self) -> None:
         path = self.knowledge_dir / "memory.md"
         path.write_text("## a\nfirst\n", encoding="utf-8")

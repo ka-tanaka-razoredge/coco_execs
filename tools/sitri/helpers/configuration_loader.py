@@ -8,6 +8,7 @@ logger = logging.getLogger(__name__)
 
 CONFIGURATIONS_DIR = Path(__file__).resolve().parent.parent / "configurations"
 PROMPT_FILE = CONFIGURATIONS_DIR / "SITRI.md"
+KNOWLEDGE_MODE_FILE = CONFIGURATIONS_DIR / "KNOWLEDGE_MODE.md"
 RULES_DIR = CONFIGURATIONS_DIR / "rules"
 KNOWLEDGE_DIR = CONFIGURATIONS_DIR / "knowledge"
 
@@ -44,8 +45,22 @@ def _configuration_files(directory: Path) -> list[Path]:
     )
 
 
+def _join(sections: list[str]) -> str:
+    return "\n\n".join(section for section in sections if section)
+
+
+def _knowledge_sections() -> list[str]:
+    return [_section(path) for path in _configuration_files(KNOWLEDGE_DIR)]
+
+
 def build_system_prompt() -> str:
+    """Database pc を調べるとき (#query_pc) の system prompt: SITRI.md + rules/ + knowledge/。"""
     sections = [_section(PROMPT_FILE)]
     sections += [_section(path) for path in _configuration_files(RULES_DIR)]
-    sections += [_section(path) for path in _configuration_files(KNOWLEDGE_DIR)]
-    return "\n\n".join(section for section in sections if section)
+    sections += _knowledge_sections()
+    return _join(sections)
+
+
+def build_knowledge_prompt() -> str:
+    """knowledge だけで答えるとき (ツール指定なし) の system prompt: KNOWLEDGE_MODE.md + knowledge/。"""
+    return _join([_section(KNOWLEDGE_MODE_FILE), *_knowledge_sections()])

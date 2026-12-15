@@ -6,6 +6,7 @@ from pydantic import BaseModel
 import os
 import requests
 import html
+from html.parser import HTMLParser
 import json
 import re
 import contextvars
@@ -44,14 +45,19 @@ from pending_confirmations import PendingConfirmations
 from prompt_skills import match_prompt_skill, prompt_skill_messages
 from tools.web_search import search_web
 from tools.kyoko.agent import (
-    KYOKO_KNOWLEDGE_DIR,
-    KYOKO_TOOL_HANDLERS,
-    KYOKO_TOOL_LIST,
-    KYOKO_TOOL_NAMES,
-    MAX_KYOKO_TOOL_STEPS,
+    KYOKO_AGENT_HANDLERS,
+    KYOKO_AGENT_TOOL,
+    KYOKO_AGENT_TOOL_LIST,
+    KYOKO_AGENT_TOOL_NAME,
+    run_kyoko,
 )
 from tools.shiki.agent import SHIKI_AGENT_TOOL, SHIKI_AGENT_TOOL_NAME, run_shiki
-from tools.sitri.agent import SITRI_AGENT_TOOL, SITRI_AGENT_TOOL_NAME, run_sitri
+from tools.sitri.agent import (
+    SITRI_AGENT_TOOL,
+    SITRI_AGENT_TOOL_NAME,
+    run_sitri,
+    sitri_tools_command_only,
+)
 from tools.vendors.canva import agent as canva_agent
 from tools.vendors.canva_mcp import agent as canva_mcp_agent
 
@@ -143,19 +149,22 @@ def _knowledge_source(path: Path) -> str:
     return str(path)
 
 
+def _tool_knowledge_dirs() -> tuple[Path, ...]:
+    # Kyoko の knowledge (tools/kyoko/configurations/knowledge) は Kyoko のプロンプトだけが読む
+    return (
+        *((CANVA_KNOWLEDGE_DIR,) if CANVA_REST_ENABLED else ()),
+        CANVA_MCP_KNOWLEDGE_DIR,
+        HELLO_MCP_KNOWLEDGE_DIR,
+        FX_MCP_KNOWLEDGE_DIR,
+    )
+
+
 def load_local_knowledge() -> list[dict]:
     documents = []
     for path in sorted(
         {
             path
-            for directory in (
-                KNOWLEDGE_DIR,
-                KYOKO_KNOWLEDGE_DIR,
-                *((CANVA_KNOWLEDGE_DIR,) if CANVA_REST_ENABLED else ()),
-                CANVA_MCP_KNOWLEDGE_DIR,
-                HELLO_MCP_KNOWLEDGE_DIR,
-                FX_MCP_KNOWLEDGE_DIR,
-            )
+            for directory in (KNOWLEDGE_DIR, *_tool_knowledge_dirs())
             for pattern in ("*.yaml", "*.yml")
             for path in directory.rglob(pattern)
             # learned/ is loaded separately, per passage, by load_learned_knowledge
@@ -176,6 +185,7 @@ def load_local_knowledge() -> list[dict]:
                 }
             )
     documents.extend(load_root_markdown_knowledge())
+    documents.extend(load_tool_text_knowledge())
     return documents
 
 
@@ -304,32 +314,102 @@ def _markdown_passages(text: str) -> list[str]:
     return passages
 
 
+# YAML 以外に RAG で読むテキスト形式。.html はタグを外して本文だけを使う
+TEXT_KNOWLEDGE_SUFFIXES = (".md", ".txt", ".html")
+_HTML_SKIPPED_TAGS = {"script", "style", "template", "noscript"}
+_HTML_BLOCK_TAGS = {
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+    "figcaption", "figure", "footer", "header", "hr", "li", "main", "nav", "ol",
+    "p", "pre", "section", "table", "td", "th", "title", "tr", "ul",
+}
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """HTML から本文テキストを取り出す。h1-h6 は Markdown の見出しにして、パッセージ分割に使う。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in _HTML_SKIPPED_TAGS:
+            self.skip_depth += 1
+        elif re.fullmatch(r"h[1-6]", tag):
+            self.parts.append("\n" + "#" * int(tag[1]) + " ")
+        elif tag in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _HTML_SKIPPED_TAGS:
+            self.skip_depth = max(0, self.skip_depth - 1)
+        elif tag in _HTML_BLOCK_TAGS or re.fullmatch(r"h[1-6]", tag):
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip_depth:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def _html_to_text(text: str) -> str:
+    extractor = _HTMLTextExtractor()
+    extractor.feed(text)
+    extractor.close()
+    return "".join(extractor.parts)
+
+
 _root_markdown_cache: dict[Path, tuple[tuple[int, int], list[dict]]] = {}
 
 
-def load_root_markdown_knowledge() -> list[dict]:
-    """knowledge 直下の *.md (memory.md など) を見出しごとのパッセージとして読む。
+def _load_text_knowledge_file(path: Path) -> list[dict]:
+    """.md / .txt / .html を見出しごとのパッセージとして読む (更新時刻とサイズでキャッシュ)。"""
+    stat = path.stat()
+    # 更新時刻だけだと、同じ刻みの中で /store が続くと古い内容のままになる。サイズも見る
+    version = (stat.st_mtime_ns, stat.st_size)
+    cached = _root_markdown_cache.get(path)
+    if cached is None or cached[0] != version:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix.lower() == ".html":
+            text = _html_to_text(text)
+        source = _knowledge_source(path)
+        cached = (
+            version,
+            [
+                {"_source": source, "key": f"{path.stem}#{index}", "content": passage}
+                for index, passage in enumerate(_markdown_passages(text), start=1)
+            ],
+        )
+        _root_markdown_cache[path] = cached
+    return cached[1]
 
-    サブディレクトリの .md と learned/ は対象外 (learned/ は load_learned_knowledge が読む)。
+
+def load_root_markdown_knowledge() -> list[dict]:
+    """knowledge 直下の *.md / *.txt / *.html (memory.md など) を見出しごとのパッセージとして読む。
+
+    サブディレクトリと learned/ は対象外 (learned/ は load_learned_knowledge が読む)。
     """
     documents = []
-    for path in sorted(KNOWLEDGE_DIR.glob("*.md")):
-        stat = path.stat()
-        # 更新時刻だけだと、同じ刻みの中で /store が続くと古い内容のままになる。サイズも見る
-        version = (stat.st_mtime_ns, stat.st_size)
-        cached = _root_markdown_cache.get(path)
-        if cached is None or cached[0] != version:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            source = _knowledge_source(path)
-            cached = (
-                version,
-                [
-                    {"_source": source, "key": f"{path.stem}#{index}", "content": passage}
-                    for index, passage in enumerate(_markdown_passages(text), start=1)
-                ],
-            )
-            _root_markdown_cache[path] = cached
-        documents.extend(cached[1])
+    for path in sorted(
+        path for path in KNOWLEDGE_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in TEXT_KNOWLEDGE_SUFFIXES
+    ):
+        documents.extend(_load_text_knowledge_file(path))
+    return documents
+
+
+def load_tool_text_knowledge() -> list[dict]:
+    """各ツールの knowledge/ 配下 (サブディレクトリを含む) の *.md / *.txt / *.html を読む。"""
+    documents = []
+    for path in sorted(
+        {
+            path
+            for directory in _tool_knowledge_dirs()
+            if directory.is_dir()
+            for path in directory.rglob("*")
+            if path.is_file() and path.suffix.lower() in TEXT_KNOWLEDGE_SUFFIXES
+        }
+    ):
+        documents.extend(_load_text_knowledge_file(path))
     return documents
 
 
@@ -748,7 +828,8 @@ def answer_from_knowledge(user_input: str, knowledge: list[dict]) -> str | None:
 
 
 LLM_TOOL_LIST = [
-  *KYOKO_TOOL_LIST,
+  # Kyoko 配下 (query_real_map と Nabiki) は見せない。Coco は kyoko に依頼するだけ
+  KYOKO_AGENT_TOOL,
   *(CANVA_TOOL_LIST if CANVA_REST_ENABLED else []),
   *CANVA_MCP_TOOL_LIST,
   *HELLO_MCP_TOOL_LIST,
@@ -836,9 +917,18 @@ TOOL_HANDLERS = {
 TOOL_HANDLERS[DAZ_AGENT_TOOL_NAME] = lambda args: run_daz(args.get("request") or "")
 TOOL_HANDLERS.update(MIRANDA_TOOL_HANDLERS)
 TOOL_HANDLERS["miranda"] = lambda args: run_miranda(args.get("request") or "")
-TOOL_HANDLERS.update(KYOKO_TOOL_HANDLERS)
+TOOL_HANDLERS[KYOKO_AGENT_TOOL_NAME] = lambda args: run_kyoko(args.get("request") or "")
+# Kyoko 直属の agent (Nabiki) は `/tools nabiki <依頼>` から直接呼ぶ
+TOOL_HANDLERS.update(KYOKO_AGENT_HANDLERS)
 TOOL_HANDLERS[SHIKI_AGENT_TOOL_NAME] = lambda args: run_shiki(args.get("request") or "")
-TOOL_HANDLERS[SITRI_AGENT_TOOL_NAME] = lambda args: run_sitri(args.get("request") or "")
+# Sitri を使えるのは `/tools sitri <依頼>` だけ (run_tools_skill が SITRI_FROM_TOOLS_COMMAND_ARG を付けて呼ぶ)。
+# Coco の LLM が選んだときなどは、/tools sitri で指定するよう案内する文を返す
+SITRI_FROM_TOOLS_COMMAND_ARG = "_from_tools_command"
+TOOL_HANDLERS[SITRI_AGENT_TOOL_NAME] = lambda args: (
+    run_sitri(args.get("request") or "")
+    if args.get(SITRI_FROM_TOOLS_COMMAND_ARG) is True
+    else sitri_tools_command_only()
+)
 if CANVA_REST_ENABLED:
     TOOL_HANDLERS.update(CANVA_TOOL_HANDLERS)
 TOOL_HANDLERS.update(CANVA_MCP_TOOL_HANDLERS)
@@ -1516,17 +1606,6 @@ def run_miranda(request: str, agents: list[str] | None = None) -> dict:
     return {"answer": answer, "tool_results": results}
 
 
-def run_kyoko_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
-    # SQL エラー時は結果を LLM に返し、SQL を直して再実行させる
-    return run_tool_react(
-        messages,
-        initial_message,
-        allowed_tool_names=KYOKO_TOOL_NAMES,
-        allowed_tools=KYOKO_TOOL_LIST,
-        max_steps=MAX_KYOKO_TOOL_STEPS,
-    )
-
-
 def run_canva_react(messages: list[dict], initial_message: dict) -> tuple[str, list]:
     # 未接続や API エラー時は hint を LLM に返し、再試行または案内させる
     return run_tool_react(
@@ -1984,6 +2063,8 @@ def _available_tool_lists() -> dict[str, dict]:
     tools = {tool["function"]["name"]: tool for tool in LLM_TOOL_LIST}
     # Miranda 直属の agent は Coco の LLM 呼び出しには渡さないが、/tools では指定できる (Routing)
     tools.update({tool["function"]["name"]: tool for tool in MIRANDA_AGENT_TOOL_LIST})
+    # Kyoko 直属の agent (Nabiki) も同じ
+    tools.update({tool["function"]["name"]: tool for tool in KYOKO_AGENT_TOOL_LIST})
     if CANVA_REST_ENABLED:
         tools.update({tool["function"]["name"]: tool for tool in CANVA_TOOL_LIST})
     return {name: tool for name, tool in tools.items() if name in TOOL_HANDLERS}
@@ -2008,8 +2089,12 @@ def _tool_cards(tools: dict[str, dict]) -> list[dict]:
 
 # Coco 直属の agent。/tools の一覧の 1 段目 (agent_cards) にこの順で出す
 COCO_DIRECT_AGENTS = ["miranda", "shiki", "sitri", "kyoko", "daz"]
-# Coco から見て孫以下の agent (Miranda 直属)。/tools の一覧の 3 段目 (descendant_cards) に出す
-COCO_DESCENDANT_AGENTS = [tool["function"]["name"] for tool in MIRANDA_AGENT_TOOL_LIST]
+# Coco から見て孫以下の agent (Miranda 直属、Kyoko 直属の順)。/tools の一覧の 3 段目 (descendant_cards) に出す
+COCO_DESCENDANT_AGENTS = [
+    tool["function"]["name"] for tool in (*MIRANDA_AGENT_TOOL_LIST, *KYOKO_AGENT_TOOL_LIST)
+]
+# 自分で答えを書いて返す Kyoko 直属の agent。/tools で指定されたら、Coco のプロンプトで LLM を呼ばずに渡す
+KYOKO_DESCENDANT_AGENTS = {tool["function"]["name"] for tool in KYOKO_AGENT_TOOL_LIST}
 
 # ツール一覧のカードの段 (Chat UI はこの順に並べ、段の間に separator を引く)
 TOOL_CARD_GROUPS = ("agent_cards", "tool_cards", "descendant_cards")
@@ -2129,7 +2214,12 @@ def run_tools_skill(query: str) -> dict | None:
         answer = result.get("answer") or result.get("error") or ""
         return _with_tool_cards(_tools_response(names, answer, [result], "miranda"), result)
     if len(names) == 1 and names[0] in ANSWERING_AGENTS:
-        # DAZ / Shiki も自分で ReAct を回すので、Coco のプロンプトで LLM を呼ぶ段は省く
+        # DAZ / Shiki / Sitri / Kyoko も自分で ReAct を回すので、Coco のプロンプトで LLM を呼ぶ段は省く
+        # Sitri はここ (`/tools sitri <依頼>`) からだけ使える
+        extra_args = {SITRI_FROM_TOOLS_COMMAND_ARG: True} if names[0] == SITRI_AGENT_TOOL_NAME else None
+        return {"skill": "tools", "tools": names, **_run_answering_agent(names[0], user_input, extra_args)}
+    if len(names) == 1 and names[0] in KYOKO_DESCENDANT_AGENTS:
+        # Kyoko 直属の agent (Nabiki) も自分で答えを書くので、Kyoko も Coco のプロンプトの LLM も通さずに渡す
         return {"skill": "tools", "tools": names, **_run_answering_agent(names[0], user_input)}
     agents = [name for name in names if name != "miranda"]
     if agents and set(agents) <= MIRANDA_AGENT_NAMES:
@@ -2174,7 +2264,7 @@ def run_tools_skill(query: str) -> dict | None:
         tool_call = tool_calls[0]
         tool_name = tool_call["function"]["name"]
 
-        if tool_name in names and tool_name in ANSWERING_AGENTS:
+        if tool_name in names and (tool_name in ANSWERING_AGENTS or tool_name in KYOKO_DESCENDANT_AGENTS):
             # DAZ / Shiki は答えの文まで返す (DAZ は確認画面 confirmation も返す) ので、そのまま返す
             return {"skill": "tools", "tools": names, **_run_answering_agent(tool_name, user_input)}
 
@@ -2455,16 +2545,22 @@ def _react_route(runner):
 
 
 # 自分で ReAct を回して答える agent。Coco は依頼文を渡し、答えを返すだけ
-ANSWERING_AGENTS = {DAZ_AGENT_TOOL_NAME, SHIKI_AGENT_TOOL_NAME, SITRI_AGENT_TOOL_NAME}
+ANSWERING_AGENTS = {
+    DAZ_AGENT_TOOL_NAME,
+    SHIKI_AGENT_TOOL_NAME,
+    SITRI_AGENT_TOOL_NAME,
+    KYOKO_AGENT_TOOL_NAME,
+}
 
 
-def _run_answering_agent(agent: str, user_input: str) -> dict:
+def _run_answering_agent(agent: str, user_input: str, extra_args: dict | None = None) -> dict:
     """agent に依頼文をそのまま渡し (添付ファイルの一覧も含む)、答えを Coco のプロンプトでまとめ直さずに返す。
 
     Coco のプロンプトで呼んだ LLM が tool_calls の request に書いた文は使わない
     (LLM が書き写すときに日本語が崩れることがあるため)。
+    extra_args はコードが付ける引数 (LLM の tool_calls の引数は使わないので、LLM からは付けられない)。
     """
-    result = execute_tool(agent, {"request": user_input})
+    result = execute_tool(agent, {"request": user_input, **(extra_args or {})})
     if isinstance(result, dict) and "answer" in result:
         return result
     error = result.get("error") if isinstance(result, dict) else None
@@ -2560,7 +2656,6 @@ def _routes(tool_names, run_route) -> dict:
 TOOL_ROUTES = {
     **_routes({"web_search"}, _react_route(run_web_search_react)),
     **_routes(ANSWERING_AGENTS, _run_answering_agent_route),
-    **_routes(KYOKO_TOOL_NAMES, _react_route(run_kyoko_react)),
     **(_routes(CANVA_TOOL_NAMES, _react_route(run_canva_react)) if CANVA_REST_ENABLED else {}),
     **_routes(CANVA_MCP_TOOL_NAMES, _react_route(run_canva_mcp_react)),
     **_routes({"miranda"}, _run_miranda_route),

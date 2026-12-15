@@ -63,7 +63,7 @@ class SitriTests(unittest.TestCase):
             patch.object(sitri, "call_pc", side_effect=requests.ConnectionError("refused")),
             patch.object(sitri, "call_llm", side_effect=replies) as llm,
         ):
-            result = sitri.run_sitri("PC を調べて")
+            result = sitri.run_sitri("#query_pc PC を調べて")
         self.assertEqual(llm.call_count, 1)
         self.assertIn("接続できませんでした", result["answer"])
         self.assertEqual(result["tool_result"]["error_type"], "SitriUserMessage")
@@ -79,7 +79,7 @@ class SitriTests(unittest.TestCase):
             patch.object(sitri, "call_llm", side_effect=replies) as llm,
         ):
             get.return_value.json.return_value = [{"name": "tag"}]
-            result = sitri.run_sitri("tags を見て")
+            result = sitri.run_sitri("#query_pc tags を見て")
 
         self.assertEqual(result["answer"], "Sitri answer")
         self.assertIn("Only read-only queries are allowed", result["tool_results"][0]["error"])
@@ -97,7 +97,7 @@ class SitriTests(unittest.TestCase):
             patch.object(sitri, "call_pc", return_value=[]),
             patch.object(sitri, "call_llm", side_effect=[*loop, message("まとめ")]) as llm,
         ):
-            result = sitri.run_sitri("一覧")
+            result = sitri.run_sitri("#query_pc 一覧")
         self.assertEqual(result["answer"], "まとめ")
         self.assertIsNone(llm.call_args_list[-1].kwargs["tools"])
 
@@ -106,28 +106,102 @@ class SitriTests(unittest.TestCase):
         recovered = sitri.recover_text_tool_call({"role": "assistant", "content": text})
         self.assertEqual(recovered["tool_calls"][0]["function"]["name"], "query_pc")
 
-    def test_coco_hands_the_users_request_to_sitri_and_returns_its_answer(self) -> None:
+    def test_knowledge_prompt_has_knowledge_but_not_the_database_instructions(self) -> None:
+        prompt = sitri.SitriAgent.knowledge_prompt
+        self.assertIn("<!-- KNOWLEDGE_MODE.md -->", prompt)
+        self.assertNotIn("<!-- SITRI.md -->", prompt)
+        self.assertNotIn("<!-- rules/pc.md -->", prompt)
+        self.assertNotIn("knowledge/README.md", prompt)
+
+    def test_query_pc_mark(self) -> None:
+        self.assertTrue(sitri.has_tool_mark("#query_pc PC の一覧"))
+        self.assertTrue(sitri.has_tool_mark("PC の一覧 (#query_pc)"))
+        self.assertFalse(sitri.has_tool_mark("PC の一覧"))
+        self.assertFalse(sitri.has_tool_mark("query_pc で PC の一覧"))
+        self.assertFalse(sitri.has_tool_mark("#query_pc2 PC の一覧"))
+
+    def test_without_mark_sitri_answers_from_knowledge_only(self) -> None:
+        with (
+            patch.object(sitri, "call_pc", side_effect=AssertionError("must not query Database pc")),
+            patch.object(sitri, "call_llm", side_effect=[message("りんごは新宿です")]) as llm,
+        ):
+            result = sitri.run_sitri("りんごはどこ?")
+        self.assertEqual(result["answer"], "りんごは新宿です")
+        self.assertEqual(result["tool_results"], [])
+        llm.assert_called_once()
+        self.assertIsNone(llm.call_args.kwargs.get("tools"))
+        self.assertEqual(
+            llm.call_args.args[0],
+            [
+                {"role": "system", "content": sitri.SitriAgent.knowledge_prompt},
+                {"role": "user", "content": "りんごはどこ?"},
+            ],
+        )
+
+    def test_knowledge_mode_does_not_run_a_tool_call_written_as_text(self) -> None:
+        reply = message(tool_call=call("query_pc", {"query": "SELECT 1"}))
+        with (
+            patch.object(sitri, "call_pc", side_effect=AssertionError("must not query Database pc")),
+            patch.object(sitri, "call_llm", side_effect=[reply]),
+        ):
+            result = sitri.run_sitri("PC の一覧")
+        self.assertEqual(result["answer"], sitri.KNOWLEDGE_NOT_FOUND_MESSAGE)
+
+    def test_with_mark_sitri_queries_the_database(self) -> None:
+        replies = [message(tool_call=call("query_pc", {"query": "SELECT 1"})), message("1 件")]
+        with (
+            patch.object(sitri, "call_pc", return_value=[{"id": 1}]) as call_pc,
+            patch.object(sitri, "call_llm", side_effect=replies) as llm,
+        ):
+            result = sitri.run_sitri("#query_pc PC の件数")
+        self.assertEqual(result["answer"], "1 件")
+        call_pc.assert_called_once_with("SELECT 1")
+        self.assertEqual(llm.call_args_list[0].args[0][0]["content"], sitri.SitriAgent.system_prompt)
+
+    def test_coco_llm_choosing_sitri_gets_the_tools_command_message(self) -> None:
         coco_reply = {"choices": [{"message": {"tool_calls": [call("sitri", {"request": "rewritten"})]}}]}
+        for query in ("PC の一覧を sitri で見て", "#query_pc PC の一覧を sitri で見て"):
+            with self.subTest(query=query):
+                with (
+                    patch("coco.retrieve_knowledge", return_value=[]),
+                    patch("coco.call_llm", side_effect=[coco_reply]) as coco_llm,
+                    patch.object(sitri, "call_llm", side_effect=AssertionError("Sitri must not be asked")),
+                ):
+                    result = coco.ask(coco.AskRequest(query=query))
+                self.assertEqual(result["answer"], sitri.SITRI_TOOLS_COMMAND_ONLY_MESSAGE)
+                self.assertEqual(result["tool"], "sitri")
+                coco_llm.assert_called_once()
+
+    def test_tools_command_with_other_tools_gets_the_tools_command_message(self) -> None:
+        coco_reply = {"choices": [{"message": {"tool_calls": [call("sitri", {"request": "x"})]}}]}
         with (
             patch("coco.retrieve_knowledge", return_value=[]),
-            patch("coco.call_llm", side_effect=[coco_reply]) as coco_llm,
-            patch.object(sitri, "call_llm", side_effect=[message("Sitri answer")]) as sitri_llm,
+            patch("coco.call_llm", side_effect=[coco_reply]),
+            patch.object(sitri, "call_llm", side_effect=AssertionError("Sitri must not be asked")),
         ):
-            result = coco.ask(coco.AskRequest(query="PC の一覧を sitri で見て"))
-
-        self.assertEqual(result["answer"], "Sitri answer")
-        self.assertEqual(result["tool"], "sitri")
-        coco_llm.assert_called_once()
-        self.assertEqual(sitri_llm.call_args.args[0][-1], {"role": "user", "content": "PC の一覧を sitri で見て"})
+            result = coco.ask(coco.AskRequest(query="/tools sitri, web_search PC の一覧"))
+        self.assertEqual(result["answer"], sitri.SITRI_TOOLS_COMMAND_ONLY_MESSAGE)
 
     def test_tools_command_runs_sitri_without_coco_llm(self) -> None:
         with (
             patch("coco.call_llm", side_effect=AssertionError("Coco must not call the LLM")),
-            patch.object(sitri, "call_llm", side_effect=[message("ありました")]),
+            patch.object(sitri, "call_llm", side_effect=[message("ありました")]) as sitri_llm,
         ):
             result = coco.ask(coco.AskRequest(query="/tools sitri PC の一覧"))
         self.assertEqual(result["answer"], "ありました")
         self.assertEqual(result["skill"], "tools")
+        self.assertEqual(sitri_llm.call_args.args[0][0]["content"], sitri.SitriAgent.knowledge_prompt)
+
+    def test_tools_command_with_mark_runs_sitri_on_the_database(self) -> None:
+        replies = [message(tool_call=call("query_pc", {"query": "SELECT 1"})), message("1 件")]
+        with (
+            patch("coco.call_llm", side_effect=AssertionError("Coco must not call the LLM")),
+            patch.object(sitri, "call_pc", return_value=[{"id": 1}]),
+            patch.object(sitri, "call_llm", side_effect=replies) as sitri_llm,
+        ):
+            result = coco.ask(coco.AskRequest(query="/tools sitri #query_pc PC の件数"))
+        self.assertEqual(result["answer"], "1 件")
+        self.assertEqual(sitri_llm.call_args_list[0].args[0][0]["content"], sitri.SitriAgent.system_prompt)
 
 
 if __name__ == "__main__":
