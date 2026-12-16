@@ -41,6 +41,7 @@ from tools.miranda.agent import (
 from tools.powershell import run_powershell
 from tools.shell import run_shell
 from tools.daz.agent import DAZ_AGENT_TOOL, DAZ_AGENT_TOOL_NAME, confirm_daz_change, run_daz
+from tools.trix.agent import TRIX_AGENT_TOOL, TRIX_AGENT_TOOL_NAME, run_trix
 from pending_confirmations import PendingConfirmations
 from prompt_skills import match_prompt_skill, prompt_skill_messages
 from tools.web_search import search_web
@@ -830,6 +831,8 @@ def answer_from_knowledge(user_input: str, knowledge: list[dict]) -> str | None:
 LLM_TOOL_LIST = [
   # Kyoko 配下 (query_real_map と Nabiki) は見せない。Coco は kyoko に依頼するだけ
   KYOKO_AGENT_TOOL,
+  # Trix 配下 (get_media_aspect_ratio) は見せない。Coco は trix に依頼するだけ
+  TRIX_AGENT_TOOL,
   *(CANVA_TOOL_LIST if CANVA_REST_ENABLED else []),
   *CANVA_MCP_TOOL_LIST,
   *HELLO_MCP_TOOL_LIST,
@@ -921,6 +924,7 @@ TOOL_HANDLERS[KYOKO_AGENT_TOOL_NAME] = lambda args: run_kyoko(args.get("request"
 # Kyoko 直属の agent (Nabiki) は `/tools nabiki <依頼>` から直接呼ぶ
 TOOL_HANDLERS.update(KYOKO_AGENT_HANDLERS)
 TOOL_HANDLERS[SHIKI_AGENT_TOOL_NAME] = lambda args: run_shiki(args.get("request") or "")
+TOOL_HANDLERS[TRIX_AGENT_TOOL_NAME] = lambda args: run_trix(args.get("request") or "")
 # Sitri を使えるのは `/tools sitri <依頼>` だけ (run_tools_skill が SITRI_FROM_TOOLS_COMMAND_ARG を付けて呼ぶ)。
 # Coco の LLM が選んだときなどは、/tools sitri で指定するよう案内する文を返す
 SITRI_FROM_TOOLS_COMMAND_ARG = "_from_tools_command"
@@ -2088,7 +2092,7 @@ def _tool_cards(tools: dict[str, dict]) -> list[dict]:
 
 
 # Coco 直属の agent。/tools の一覧の 1 段目 (agent_cards) にこの順で出す
-COCO_DIRECT_AGENTS = ["miranda", "shiki", "sitri", "kyoko", "daz"]
+COCO_DIRECT_AGENTS = ["miranda", "shiki", "sitri", "kyoko", "daz", "trix"]
 # Coco から見て孫以下の agent (Miranda 直属、Kyoko 直属の順)。/tools の一覧の 3 段目 (descendant_cards) に出す
 COCO_DESCENDANT_AGENTS = [
     tool["function"]["name"] for tool in (*MIRANDA_AGENT_TOOL_LIST, *KYOKO_AGENT_TOOL_LIST)
@@ -2550,6 +2554,7 @@ ANSWERING_AGENTS = {
     SHIKI_AGENT_TOOL_NAME,
     SITRI_AGENT_TOOL_NAME,
     KYOKO_AGENT_TOOL_NAME,
+    TRIX_AGENT_TOOL_NAME,
 }
 
 

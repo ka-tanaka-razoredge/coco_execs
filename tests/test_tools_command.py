@@ -186,7 +186,7 @@ def test_no_tool_name_lists_available_tools(monkeypatch):
 def test_tool_list_has_cards_for_every_available_tool(monkeypatch):
     monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
     available = coco._available_tool_lists()
-    direct_agents = ["miranda", "shiki", "sitri", "kyoko", "daz"]
+    direct_agents = ["miranda", "shiki", "sitri", "kyoko", "daz", "trix"]
     descendant_agents = ["hideko", "andy", "yukari", "nabiki"]
 
     for query in ("/tools", "/tools web_search, nope 何か"):
