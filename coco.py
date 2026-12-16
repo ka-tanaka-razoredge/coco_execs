@@ -43,7 +43,7 @@ from tools.shell import run_shell
 from tools.daz.agent import DAZ_AGENT_TOOL, DAZ_AGENT_TOOL_NAME, confirm_daz_change, run_daz
 from tools.trix.agent import TRIX_AGENT_TOOL, TRIX_AGENT_TOOL_NAME, run_trix
 from pending_confirmations import PendingConfirmations
-from prompt_skills import match_prompt_skill, prompt_skill_messages
+from prompt_skills import load_prompt_skills, match_prompt_skill, prompt_skill_messages
 from tools.web_search import search_web
 from tools.kyoko.agent import (
     KYOKO_AGENT_HANDLERS,
@@ -2036,7 +2036,7 @@ def run_prompt_skill(skill, trigger: str, text: str) -> dict:
 
 
 TOOLS_COMMAND = re.compile(
-    r"^/tools(?=[:\s]|$):?\s*([A-Za-z0-9_.\-]+(?:\s*,\s*[A-Za-z0-9_.\-]+)*)?\s*(.*)$", re.DOTALL
+    r"^/tools(?=\s|$)\s*([A-Za-z0-9_.\-]+(?:\s*,\s*[A-Za-z0-9_.\-]+)*)?\s*(.*)$", re.DOTALL
 )
 TOOLS_COMMAND_MAX_STEPS = 5
 TOOLS_USAGE = (
@@ -2046,9 +2046,9 @@ TOOLS_USAGE = (
 
 
 def parse_tools_command(query: str) -> tuple[list[str], str] | None:
-    """`/tools a, b <依頼文>` (`/tools:` も可) を ([a, b], 依頼文) にする。
+    """`/tools a, b <依頼文>` を ([a, b], 依頼文) にする。
 
-    /tools コマンドでなければ (`/toolsx` など) None。ツール名がなければ names は空。
+    /tools コマンドでなければ (`/toolsx` や `/tools:` など) None。ツール名がなければ names は空。
     """
     match = TOOLS_COMMAND.match(query.strip())
     if match is None:
@@ -2321,11 +2321,45 @@ def run_tools_skill(query: str) -> dict | None:
     return _tools_response(names, answer, results, last_tool)
 
 
+def handle_store_command(content: str) -> dict:
+    if not content:
+        return {"status": "error", "answer": STORE_USAGE}
+    try:
+        prepend_memory(KNOWLEDGE_DIR / "memory.md", content)
+    except Exception as error:
+        logger.exception("Failed to store memory: %s", error)
+        return {"status": "error", "answer": f"✗ 保存失敗: {error}"}
+    return {"status": "success", "answer": "✓ memory.md に記録しました"}
+
+
+def run_store_skill(query: str) -> dict | None:
+    content = parse_store_command(query)
+    return None if content is None else handle_store_command(content)
+
+
+def run_slashcommands_skill(query: str) -> dict:
+    """List the slash commands defined in .coco/skills (trigger — description)."""
+    skills = sorted(load_prompt_skills(), key=lambda skill: skill.triggers[0])
+    lines = []
+    for skill in skills:
+        line = ", ".join(skill.triggers)
+        if skill.description:
+            line += f" — {skill.description}"
+        lines.append(line)
+    return {
+        "status": "success",
+        "skill": "slashcommands",
+        "answer": "\n".join(lines) if lines else "スラッシュコマンドはありません。",
+    }
+
+
 # Skills whose SKILL.md has `handler: <name>` run these instead of the LLM.
 # A handler returns None when the input is not really its command.
 SKILL_HANDLERS = {
     "learn": run_learn_skill,
     "tools": run_tools_skill,
+    "store": run_store_skill,
+    "slashcommands": run_slashcommands_skill,
 }
 
 
@@ -2341,17 +2375,6 @@ def run_skill(query: str, skill, trigger: str, text: str) -> dict | None:
             "answer": f"スキル '{skill.name}' のハンドラ '{skill.handler}' がありません。",
         }
     return handler(query)
-
-
-def handle_store_command(content: str) -> dict:
-    if not content:
-        return {"status": "error", "answer": STORE_USAGE}
-    try:
-        prepend_memory(KNOWLEDGE_DIR / "memory.md", content)
-    except Exception as error:
-        logger.exception("Failed to store memory: %s", error)
-        return {"status": "error", "answer": f"✗ 保存失敗: {error}"}
-    return {"status": "success", "answer": "✓ memory.md に記録しました"}
 
 
 @app.get("/canva/oauth/start")
@@ -2670,10 +2693,6 @@ TOOL_ROUTES = {
 
 
 def _ask(req: AskRequest):
-    store_content = parse_store_command(req.query)
-    if store_content is not None:
-        return handle_store_command(store_content)
-
     skill_match = match_prompt_skill(req.query)
     if skill_match is not None:
         skill_result = run_skill(req.query, *skill_match)

@@ -14,7 +14,7 @@
 | フロントエンド | `coco_facade`（Next.js） |
 
 - 推論は外部に任せています。`coco.py` / `tools/daz/compare.py` は OpenAI 互換 API に HTTP でリクエストを送るだけで、LLM を読み込んだり推論を実行したりしません。
-- エージェントとしての機能は、ツール呼び出し（Miranda, Daz, Trix, Sitri）、記憶（`/store`）、学習と PDF のパッセージ検索（`/lean`）です。
+- エージェントとしての機能は、ツール呼び出し（Miranda, Daz, Trix, Sitri）、記憶（`/store`）、学習と PDF のパッセージ検索（`/learn`）です。
 - `tools/daz/pose_fit.py` は MediaPipe の姿勢推定モデルを Coco の中で直接実行します。これは LLM ではないため、上の分類には影響しません。
 
 ### Copilot / Claude Code との対応

@@ -11,7 +11,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-STORE_COMMAND = re.compile(r"^/store:?(?:\s+|$)(.*)$", re.DOTALL)
+STORE_COMMAND = re.compile(r"^/store(?:\s+|$)(.*)$", re.DOTALL)
 STORE_MAX_BYTES = int(os.environ.get("STORE_MAX_BYTES", str(512 * 1024 * 1024)))
 STORE_USAGE = "使い方: /store <記録する内容>"
 

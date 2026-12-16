@@ -1,7 +1,7 @@
 ---
 name: personal-language-commands
 description: Interpret and execute personal language shortcuts such as /2en, /2jp, and /hswp consistently across AI agents.
-triggers: ["/2en:", "/2jp:", "/hswp:"]
+triggers: ["/2en", "/2jp", "/hswp"]
 ---
 
 # Personal Language Commands
@@ -21,7 +21,7 @@ Agents should recognize these commands when they appear as slash commands, prefi
 **Purpose:** Translate Japanese into English.
 
 **Input format:**
-`/2en: [Japanese text]`
+`/2en [Japanese text]`
 
 **Instructions:**
 - Translate the provided Japanese text into natural English.
@@ -40,7 +40,7 @@ Agents should recognize these commands when they appear as slash commands, prefi
 **Purpose:** Translate non-Japanese text into Japanese.
 
 **Input format:**
-`/2jp: [Non-Japanese text]`
+`/2jp [Non-Japanese text]`
 
 **Instructions:**
 - Translate the provided text into Japanese.
@@ -54,7 +54,7 @@ Agents should recognize these commands when they appear as slash commands, prefi
 **Purpose:** Explain how to pronounce a word or phrase.
 
 **Input format:**
-`/hswp: [word or phrase]`
+`/hswp [word or phrase]`
 
 **Instructions:**
 - Provide the pronunciation in IPA.
@@ -78,7 +78,7 @@ Agents should recognize these commands when they appear as slash commands, prefi
 ### `/2en`
 
 Input:
-`/2en: インディーズ・レーベル`
+`/2en インディーズ・レーベル`
 
 Output:
 `Independent label`
@@ -89,7 +89,7 @@ IPA:
 ### `/2jp`
 
 Input:
-`/2jp: sanctimonious`
+`/2jp sanctimonious`
 
 Output:
 `独善的な、偽善的な`
@@ -97,7 +97,7 @@ Output:
 ### `/hswp`
 
 Input:
-`/hswp: sanctimonious`
+`/hswp sanctimonious`
 
 Output:
 `/ˌsæŋktɪˈmoʊniəs/`

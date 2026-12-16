@@ -13,10 +13,10 @@ HEADING = re.compile(r"^## \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$", re.MULTILINE)
     ("query", "expected"),
     [
         ("/store 今日は晴れ", "今日は晴れ"),
-        ("/store: 今日は晴れ", "今日は晴れ"),
+        ("/store: 今日は晴れ", None),
         ("  /store 1行目\n2行目  ", "1行目\n2行目"),
         ("/store", ""),
-        ("/store:", ""),
+        ("/store:", None),
         ("/storex abc", None),
         ("今日は /store しない", None),
         ("/learn a b c", None),
@@ -65,7 +65,7 @@ def test_prepend_memory_keeps_single_entry_larger_than_limit(tmp_path):
 def test_ask_store_command(tmp_path, monkeypatch):
     monkeypatch.setattr(coco, "KNOWLEDGE_DIR", tmp_path)
     coco.ask(coco.AskRequest(query="/store 牛乳を買う"))
-    result = coco.ask(coco.AskRequest(query="/store: 卵を買う"))
+    result = coco.ask(coco.AskRequest(query="/store 卵を買う"))
     assert result["status"] == "success"
     assert entries(tmp_path / "memory.md") == ["卵を買う", "牛乳を買う"]
 

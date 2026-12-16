@@ -4,22 +4,25 @@ A SKILL.md becomes a prompt skill when its YAML frontmatter has a `trigger`
 (one) or `triggers` (several):
 
     ---
-    name: translate-to-english
+    name: summarize
     description: ...
-    trigger: "2en:"
+    trigger: "/sum"
     ---
     (body = system prompt)
 
     ---
     name: personal-language-commands
-    triggers: ["/2en:", "/2jp:", "/hswp:"]
+    triggers: ["/2en", "/2jp", "/hswp"]
     ---
     (body = system prompt describing every command)
 
-An input starting with a trigger is sent to the LLM with the body as the
-system prompt. With one trigger the user message is the rest of the input;
-with several, the trigger is kept ("/2jp: text") so the LLM knows which
-command was used.
+An input matches a trigger when it starts with the trigger followed by
+whitespace or the end of the input ("/2en text"), like a slash command:
+"/2enx" and "/2en: text" do not match.
+
+A matching input is sent to the LLM with the body as the system prompt.
+With one trigger the user message is the rest of the input; with several,
+the trigger is kept ("/2jp text") so the LLM knows which command was used.
 
 A skill with a `handler` runs Python code registered under that name in
 coco.SKILL_HANDLERS instead of the LLM; its body is only documentation:
@@ -58,7 +61,7 @@ class PromptSkill:
     prompt: str
     path: Path
     handler: str | None = None
-    handler: str | None = None
+    description: str = ""
 
     @property
     def keeps_trigger(self) -> bool:
@@ -122,6 +125,7 @@ def load_prompt_skills(skills_dir: Path | None = None) -> list[PromptSkill]:
         handler = handler.strip() if isinstance(handler, str) and handler.strip() else None
         if not triggers or not (body or handler):
             continue
+        description = meta.get("description")
         skills.append(
             PromptSkill(
                 name=str(meta.get("name") or directory.name),
@@ -129,6 +133,7 @@ def load_prompt_skills(skills_dir: Path | None = None) -> list[PromptSkill]:
                 prompt=body,
                 path=path,
                 handler=handler,
+                description=description.strip() if isinstance(description, str) else "",
             )
         )
     return skills
@@ -137,15 +142,21 @@ def load_prompt_skills(skills_dir: Path | None = None) -> list[PromptSkill]:
 def match_prompt_skill(
     query: str, skills: list[PromptSkill] | None = None
 ) -> tuple[PromptSkill, str, str] | None:
-    """Return (skill, matched trigger, text after it) when the query starts with a trigger."""
+    """Return (skill, matched trigger, text after it) when the query starts with a trigger.
+
+    The trigger must be followed by whitespace or the end of the query.
+    """
     if skills is None:
         skills = load_prompt_skills()
     text = query.lstrip()
     candidates = [(trigger, skill) for skill in skills for trigger in skill.triggers]
-    # Longest trigger first so "2en:" does not shadow e.g. "2en-us:".
+    # Longest trigger first so "/en" does not shadow e.g. "/en us".
     for trigger, skill in sorted(candidates, key=lambda c: len(c[0]), reverse=True):
-        if text.startswith(trigger):
-            return skill, trigger, text[len(trigger):].strip()
+        if not text.startswith(trigger):
+            continue
+        rest = text[len(trigger):]
+        if not rest or rest[0].isspace():
+            return skill, trigger, rest.strip()
     return None
 
 

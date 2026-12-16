@@ -24,11 +24,11 @@ sequenceDiagram
     API->>API: query 必須チェック (空なら 400)
     API->>Coco: POST /ask {query}
 
-    alt /store: コマンド
-        Coco->>KB: memory.md の先頭に追記
-        Coco-->>API: {answer}
-    else スキル一致 (/learn など)
+    alt スキル一致 (/store, /learn など)
         Coco->>Coco: run_skill() (handler または prompt skill)
+        opt /store
+            Coco->>KB: memory.md の先頭に追記
+        end
         Coco-->>API: {answer}
     else メディアURL表示依頼
         Coco->>Coco: try_handle_media_display_request()

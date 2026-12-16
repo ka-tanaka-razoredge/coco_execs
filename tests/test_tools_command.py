@@ -40,8 +40,7 @@ def tool_names(tools) -> list[str]:
 
 def test_parse_tools_command():
     assert coco.parse_tools_command("/tools web_search 今日の天気") == (["web_search"], "今日の天気")
-    assert coco.parse_tools_command("/tools: web_search 今日の天気") == (["web_search"], "今日の天気")
-    assert coco.parse_tools_command("  /tools:web_search , run_shell,web_search\nls -la ") == (
+    assert coco.parse_tools_command("  /tools web_search , run_shell,web_search\nls -la ") == (
         ["web_search", "run_shell"],
         "ls -la",
     )
@@ -49,6 +48,8 @@ def test_parse_tools_command():
     assert coco.parse_tools_command("/tools   ") == ([], "")
     assert coco.parse_tools_command("/tools 今日の天気") == ([], "今日の天気")
     assert coco.parse_tools_command("/toolsx web_search x") is None
+    assert coco.parse_tools_command("/tools: web_search x") is None
+    assert coco.parse_tools_command("/tools:web_search x") is None
     assert coco.parse_tools_command("tools: web_search x") is None
 
 
@@ -167,7 +168,7 @@ def test_unknown_tool_lists_available_without_llm(monkeypatch):
 def test_missing_prompt_shows_usage(monkeypatch):
     monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
 
-    for query in ("/tools web_search", "/tools", "/tools: web_search"):
+    for query in ("/tools web_search", "/tools", "/tools\nweb_search"):
         result = coco.ask(coco.AskRequest(query=query))
         assert result["status"] == "error"
         assert "使い方" in result["answer"]
@@ -176,7 +177,7 @@ def test_missing_prompt_shows_usage(monkeypatch):
 def test_no_tool_name_lists_available_tools(monkeypatch):
     monkeypatch.setattr(coco, "call_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
 
-    for query in ("/tools", "/tools:", "/tools   ", "/tools 今日の天気"):
+    for query in ("/tools", "/tools   ", "/tools 今日の天気"):
         result = coco.ask(coco.AskRequest(query=query))
         assert result["status"] == "error"
         assert "使い方" in result["answer"]

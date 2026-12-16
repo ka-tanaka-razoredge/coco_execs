@@ -12,7 +12,7 @@ handler: tools
 
 ## 使い方
 
-- `/tools <tool>[, <tool>...] <依頼文>` (`/tools:` でもよい)
+- `/tools <tool>[, <tool>...] <依頼文>`
   - 例: `/tools web_search 今日の東京の天気`
   - 例: `/tools web_search, run_shell 最新の Python のバージョンを調べて、手元の python3 と比べて`
   - ツール名は英数字・`_`・`.`・`-` のみ。カンマの前後の空白はあってもよい
@@ -28,7 +28,7 @@ handler: tools
 - `generate_image` はふだんと同じくバックグラウンドで生成する
 - 存在しないツール名を指定したときは LLM を呼ばず、使えるツール名の一覧を返す
 - ツール名を指定しなかったとき (`/tools` だけ、または `/tools 今日の天気` のように依頼文だけ) も LLM を呼ばず、使い方と使えるツール名の一覧を返す
-- `/toolsx` のように `/tools` の直後が空白・`:`・行末でない入力は、このコマンドとして扱わない
+- `/toolsx` や `/tools:` のように `/tools` の直後が空白・行末でない入力は、このコマンドとして扱わない
 
 ## Miranda 直属の agent を指定したとき (Routing)
 
