@@ -52,7 +52,12 @@ from tools.kyoko.agent import (
     KYOKO_AGENT_TOOL_NAME,
     run_kyoko,
 )
-from tools.shiki.agent import SHIKI_AGENT_TOOL, SHIKI_AGENT_TOOL_NAME, run_shiki
+from tools.shiki.agent import (
+    SHIKI_AGENT_TOOL,
+    SHIKI_AGENT_TOOL_NAME,
+    list_knowledge_files as list_shiki_knowledge_files,
+    run_shiki,
+)
 from tools.sitri.agent import (
     SITRI_AGENT_TOOL,
     SITRI_AGENT_TOOL_NAME,
@@ -2353,6 +2358,55 @@ def run_slashcommands_skill(query: str) -> dict:
     }
 
 
+def list_coco_knowledge_files() -> list[Path]:
+    """Coco が .coco/ から読むファイル: COCO.md と、スキルとして読み込んだ SKILL.md。
+
+    どちらも呼ばれるたびに読み直しているので、いまの状態を返す。
+    knowledge/ (RAG) は質問ごとに絞り込んで読むため、ここには入れない。
+    """
+    files = [COCO_INSTRUCTIONS_PATH] if load_coco_instructions() else []
+    return files + [skill.path for skill in load_prompt_skills()]
+
+
+# /knowledge <agent> で一覧を出せる agent。agent を足すときは、その agent の list_knowledge_files をここに足す
+KNOWLEDGE_FILE_LISTERS = {
+    "coco": list_coco_knowledge_files,
+    "shiki": list_shiki_knowledge_files,
+}
+KNOWLEDGE_DEFAULT_AGENT = "coco"
+KNOWLEDGE_USAGE = (
+    "使い方: /knowledge [agent]\n"
+    "例: /knowledge shiki (agent を省くと coco)\n"
+    f"使える agent: {', '.join(KNOWLEDGE_FILE_LISTERS)}"
+)
+
+
+def _display_path(path: Path) -> str:
+    """coco_execs からの相対パス。外にあるファイルは絶対パスのまま。
+
+    シンボリックリンクはたどらない (agent が読んだ場所を見せる。
+    例: tools/shiki/configurations/knowledge/00000100.md は documents/specifications/ へのリンク)。
+    """
+    root = Path(os.path.abspath(Path(__file__).parent))
+    path = Path(os.path.abspath(path))
+    return path.relative_to(root).as_posix() if root in path.parents else str(path)
+
+
+def run_knowledge_skill(query: str) -> dict:
+    """`/knowledge [agent]`: その agent が読み込んだ知識ファイルを一覧にする (LLM は使わない)。"""
+    agent = query.strip()[len("/knowledge"):].strip().lower() or KNOWLEDGE_DEFAULT_AGENT
+    lister = KNOWLEDGE_FILE_LISTERS.get(agent)
+    if lister is None:
+        return {"status": "error", "skill": "knowledge", "answer": f"agent '{agent}' はありません。\n{KNOWLEDGE_USAGE}"}
+    files = [_display_path(path) for path in lister()]
+    title = f"{agent.capitalize()} が読み込んだ知識ファイル ({len(files)} 件):"
+    return {
+        "status": "success",
+        "skill": "knowledge",
+        "answer": title + "".join(f"\n- {file}" for file in files) if files else f"{title} なし",
+    }
+
+
 # Skills whose SKILL.md has `handler: <name>` run these instead of the LLM.
 # A handler returns None when the input is not really its command.
 SKILL_HANDLERS = {
@@ -2360,6 +2414,7 @@ SKILL_HANDLERS = {
     "tools": run_tools_skill,
     "store": run_store_skill,
     "slashcommands": run_slashcommands_skill,
+    "knowledge": run_knowledge_skill,
 }
 
 

@@ -7,9 +7,27 @@ from xmlrpc.client import DateTime, ProtocolError
 
 import coco
 from tools.shiki import agent as shiki
+from tools.shiki.tools.knowledge_reader import NOT_FOUND, KnowledgeReader
 from tools.shiki.tools.wiki_it_helper import WikiItHelper
 
-WIKI_IT_TOOLS = ("get_wiki_it_page", "list_wiki_it_pages", "search_wiki_it", "list_wiki_it_bookmarks")
+WIKI_IT_TOOLS = (
+    "get_wiki_it_page",
+    "list_wiki_it_pages",
+    "search_wiki_it",
+    "list_wiki_it_bookmarks",
+    "search_shiki_knowledge",
+    "list_shiki_tools",
+)
+
+KNOWLEDGE_TEXT = (
+    "# Claude\n\n- C:\\Users\\someone\\.claude\n\n"
+    "# Windows\n\n"
+    "## 起動Listener\n\n- 以下へshortcutをdeployする\n  - Startup\n\n"
+    "# Windows - WSL\n\n"
+    "## Windowsに接続されているE driveをWSLに認識させる\n\n"
+    "```\n# not a heading\nsudo mount -t drvfs E: /mnt/e\n```\n\n"
+    "# learn feature\n\n- サーバを再起動して実行したい処理は、バックグラウンドで実行した\n"
+)
 
 
 def call(name, args, call_id="call-1"):
@@ -54,20 +72,101 @@ class ShikiTests(unittest.TestCase):
 
     def test_bookmarks_are_the_answer_without_asking_the_llm_again(self) -> None:
         reply = message(tool_call=call("list_wiki_it_bookmarks", {}))
-        # 本物の bookmarks.md はブックマークを足すたびに変わるので、テスト用のファイルを読ませる
-        bookmarks = Path(tempfile.mkdtemp()) / "bookmarks.md"
-        bookmarks.write_text(
-            "# ブックマーク\n\n説明の文。\n\n- `ai_agent.index`: AI agent の目次\n", encoding="utf-8"
+        # 本物の knowledge はブックマークを足すたびに変わるので、テスト用のファイルを読ませる。
+        # ほかの節の `- ` の行や、コードブロックの中の `# ` は一覧に入らない
+        knowledge = Path(tempfile.mkdtemp()) / "shiki_00000100.md"
+        knowledge.write_text(
+            "# Windows\n\n- C:\\Users\\someone\n\n```\n# not a heading\n- not a bookmark\n```\n\n"
+            "# bookmarks on wiki_it\n\n説明の文。\n\n- `ai_agent.index`: AI agent\n\n"
+            "## 小見出し\n\n- `project.coco.index`: Project Coco\n\n"
+            "# After\n\n- after the section\n",
+            encoding="utf-8",
         )
         with (
-            patch.object(shiki, "_wiki_it_helper", WikiItHelper(bookmarks_file=bookmarks)),
+            patch.object(shiki, "_wiki_it_helper", WikiItHelper(knowledge_file=knowledge)),
             patch.object(shiki, "call_llm", side_effect=[reply]) as llm,
             patch.object(shiki, "get_wiki_it", side_effect=AssertionError("must not touch wiki_it")),
         ):
             result = shiki.run_shiki("list bookmarks")
         llm.assert_called_once()
-        self.assertEqual(result["answer"], "ブックマーク:\n- `ai_agent.index`: AI agent の目次")
+        self.assertEqual(
+            result["answer"], "ブックマーク:\n- `ai_agent.index`: AI agent\n- `project.coco.index`: Project Coco"
+        )
         self.assertEqual(result["tool_results"], [result["answer"]])
+
+    def test_no_bookmarks_section_means_no_bookmarks(self) -> None:
+        knowledge = Path(tempfile.mkdtemp()) / "shiki_00000100.md"
+        knowledge.write_text("# Windows\n\n- C:\\Users\\someone\n", encoding="utf-8")
+        self.assertEqual(WikiItHelper(knowledge_file=knowledge).list_bookmarks(), "ブックマークはありません。")
+
+    def _knowledge_reader(self) -> KnowledgeReader:
+        directory = Path(tempfile.mkdtemp())
+        (directory / "shiki_00000100.md").write_text(KNOWLEDGE_TEXT, encoding="utf-8")
+        (directory / "README.md").write_text("# README\n\nWindows の説明。\n", encoding="utf-8")
+        return KnowledgeReader(knowledge_dir=directory)
+
+    def test_knowledge_is_split_into_sections_by_headings(self) -> None:
+        sections = self._knowledge_reader().sections()
+        # 本文のない見出し (Windows) と README.md は入らない。コードブロックの中の `#` は見出しにならない
+        self.assertEqual(
+            [section["heading"] for section in sections],
+            [
+                "Claude",
+                "Windows > 起動Listener",
+                "Windows - WSL > Windowsに接続されているE driveをWSLに認識させる",
+                "learn feature",
+            ],
+        )
+        self.assertIn("# not a heading", sections[2]["text"])
+
+    def test_knowledge_search_matches_words_and_japanese_pairs(self) -> None:
+        reader = self._knowledge_reader()
+        # 3 文字以上の英数字の語で当てる (E は短いので使わない)
+        self.assertTrue(reader.search("WSL E drive").startswith("## Windows - WSL > Windowsに接続されているE drive"))
+        # 日本語は 2 文字の組で当てる (windows と「起動」)
+        self.assertTrue(reader.search("Windows起動時").startswith("## Windows > 起動Listener (shiki_00000100.md)"))
+        # 質問文の大半がキーワードでも、本文に「実行」「した」が多い節より、見出しに当たる節が先に来る
+        self.assertTrue(
+            reader.search("Windows起動時にprogramを実行したい").startswith("## Windows > 起動Listener")
+        )
+        # 英字だけの 2 文字の組では当てない
+        self.assertEqual(reader.search("docker"), NOT_FOUND)
+
+    def test_knowledge_search_leaves_out_sections_far_below_the_top(self) -> None:
+        # 起動Listener は windows (見出し) と「起動」(見出し) で 6 点。WSL の節は windows (見出し) だけの 3 点で、
+        # 半分ちょうどなので入る。「起動」が本文にあるだけの learn feature (1 点) は入らない
+        result = self._knowledge_reader().search("Windows起動")
+        self.assertTrue(result.startswith("## Windows > 起動Listener"))
+        self.assertIn("## Windows - WSL", result)
+        self.assertNotIn("learn feature", result)
+
+    def test_knowledge_search_is_a_tool_result_for_the_llm(self) -> None:
+        replies = [message(tool_call=call("search_shiki_knowledge", {"keyword": "Windows起動時"})), message("Startup へ")]
+        with (
+            patch.object(shiki, "_knowledge_reader", self._knowledge_reader()),
+            patch.object(shiki, "call_llm", side_effect=replies) as llm,
+            patch.object(shiki, "get_wiki_it", side_effect=AssertionError("must not touch wiki_it")),
+        ):
+            result = shiki.run_shiki("Windows起動時にprogramを実行したい")
+        self.assertEqual(result["answer"], "Startup へ")
+        self.assertIn("起動Listener", result["tool_results"][0])
+        # 節の本文は LLM に渡し、答えは LLM が書く
+        self.assertIn("起動Listener", llm.call_args_list[1].args[0][-1]["content"])
+
+    def test_tool_list_is_the_answer_with_cards_without_asking_the_llm_again(self) -> None:
+        reply = message(tool_call=call("list_shiki_tools", {}))
+        with (
+            patch.object(shiki, "call_llm", side_effect=[reply]) as llm,
+            patch.object(shiki, "get_wiki_it", side_effect=AssertionError("must not touch wiki_it")),
+        ):
+            result = shiki.run_shiki("list your tools")
+        llm.assert_called_once()
+        names = [card["name"] for card in result["tool_cards"]]
+        # list_shiki_tools 自身は一覧に入れない
+        self.assertEqual(sorted(names), sorted(set(WIKI_IT_TOOLS) - {"list_shiki_tools"}))
+        self.assertTrue(result["answer"].startswith("Shiki のツール:\n- search_shiki_knowledge: "))
+        for name in names:
+            self.assertIn(f"- {name}: ", result["answer"])
 
     def test_tools_call_wiki_it(self) -> None:
         client = MagicMock()

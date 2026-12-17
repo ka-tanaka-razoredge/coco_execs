@@ -44,8 +44,13 @@ def _configuration_files(directory: Path) -> list[Path]:
     )
 
 
-def build_system_prompt() -> str:
-    sections = [_section(PROMPT_FILE)]
-    sections += [_section(path) for path in _configuration_files(RULES_DIR)]
-    sections += [_section(path) for path in _configuration_files(KNOWLEDGE_DIR)]
-    return "\n\n".join(section for section in sections if section)
+def load_sections() -> list[tuple[Path, str]]:
+    """プロンプトに入れるファイルと、その節の組 (SHIKI.md, rules/, knowledge/ の順)。空のファイルは入れない。"""
+    paths = [PROMPT_FILE, *_configuration_files(RULES_DIR), *_configuration_files(KNOWLEDGE_DIR)]
+    return [(path, section) for path in paths if (section := _section(path))]
+
+
+def build_system_prompt(sections: list[tuple[Path, str]] | None = None) -> str:
+    if sections is None:
+        sections = load_sections()
+    return "\n\n".join(section for _, section in sections)

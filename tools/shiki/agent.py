@@ -2,7 +2,9 @@
 
 Coco が知っているのは `shiki` ツール (SHIKI_AGENT_TOOL) と run_shiki だけ。
 wiki_it のツール (get_wiki_it_page / list_wiki_it_pages / search_wiki_it)、
-ブックマークのツール (list_wiki_it_bookmarks: knowledge/bookmarks.md の一覧をそのまま答えにする)、
+ブックマークのツール (list_wiki_it_bookmarks: knowledge/shiki_00000100.md の「bookmarks on wiki_it」節の一覧をそのまま答えにする)、
+knowledge のツール (search_shiki_knowledge: knowledge/*.md の節をキーワードで探す)、
+ツール一覧のツール (list_shiki_tools: Shiki のツールの一覧をそのまま答えにし、Chat UI のカードも付ける)、
 プロンプト、ReAct はすべてここで持つ。wiki_it は読み取り専用。
 接続先と認証は環境変数 WIKI_IT_URL / WIKI_IT_USER / WIKI_IT_PASSWORD を使う。
 """
@@ -12,12 +14,20 @@ import logging
 import os
 import re
 import uuid
+from pathlib import Path
 from xmlrpc.client import Fault, ProtocolError
 
 import requests
 
 from llm_masking import Masker
-from tools.shiki.helpers.configuration_loader import build_system_prompt
+from tools.shiki.helpers.configuration_loader import build_system_prompt, load_sections
+from tools.shiki.tools.knowledge_reader import KnowledgeReader
+from tools.shiki.tools.list_shiki_tools import (
+    LIST_SHIKI_TOOLS_NAME,
+    LIST_SHIKI_TOOLS_TOOL_SPEC,
+    format_shiki_tools,
+    list_shiki_tools,
+)
 from tools.shiki.tools.wiki_it import WikiIt
 from tools.shiki.tools.wiki_it_helper import WikiItHelper
 
@@ -92,6 +102,21 @@ SHIKI_OWN_TOOL_LIST = [
     {
         "type": "function",
         "function": {
+            "name": "search_shiki_knowledge",
+            "description": (
+                "Search Shiki's own knowledge notes (Windows, WSL, Claude, bookmarks and more) by keyword. "
+                "Use this first, before searching wiki_it."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"keyword": {"type": "string"}},
+                "required": ["keyword"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "get_wiki_it_page",
             "description": (
                 "Get the full text of a known DokuWiki page from wiki_it. The returned page uses DokuWiki "
@@ -141,6 +166,7 @@ SHIKI_OWN_TOOL_LIST = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    LIST_SHIKI_TOOLS_TOOL_SPEC,
 ]
 
 # このツールの結果 (ブックマークの一覧) は、LLM に書き直させずにそのまま答えにする。
@@ -148,6 +174,7 @@ SHIKI_OWN_TOOL_LIST = [
 BOOKMARKS_TOOL_NAME = "list_wiki_it_bookmarks"
 
 _wiki_it_helper = WikiItHelper()
+_knowledge_reader = KnowledgeReader()
 
 SHIKI_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in SHIKI_OWN_TOOL_LIST}
 
@@ -161,9 +188,11 @@ def _required(args: dict, name: str) -> str:
 
 SHIKI_OWN_TOOL_HANDLERS = {
     BOOKMARKS_TOOL_NAME: lambda args: _wiki_it_helper.list_bookmarks(),
+    "search_shiki_knowledge": lambda args: _knowledge_reader.search(_required(args, "keyword")),
     "get_wiki_it_page": lambda args: _call_wiki_it("get_page", _required(args, "page")),
     "list_wiki_it_pages": lambda args: _call_wiki_it("list_pages"),
     "search_wiki_it": lambda args: _call_wiki_it("search", _required(args, "keyword")),
+    LIST_SHIKI_TOOLS_NAME: lambda args: list_shiki_tools(SHIKI_OWN_TOOL_LIST),
 }
 
 
@@ -184,7 +213,10 @@ def run_shiki_tool(tool_name: str, args: dict):
 class ShikiAgent:
     name = "shiki"
     # 本文は configurations/ (SHIKI.md, rules/, knowledge/) から作る。Shiki の LLM 呼び出しにだけ渡す
-    system_prompt = build_system_prompt()
+    # 起動時に 1 回だけ読むので、/knowledge shiki にはそのとき読んだファイルを見せる
+    _sections = load_sections()
+    system_prompt = build_system_prompt(_sections)
+    knowledge_files = tuple(path for path, _ in _sections)
 
     tool_spec = {
         "type": "function",
@@ -207,6 +239,11 @@ class ShikiAgent:
 
 SHIKI_AGENT_TOOL = ShikiAgent.tool_spec
 SHIKI_AGENT_TOOL_NAME = ShikiAgent.name
+
+
+def list_knowledge_files() -> list[Path]:
+    """Shiki が system prompt に入れたファイル (起動時に読んだもの)。/knowledge shiki が使う。"""
+    return list(ShikiAgent.knowledge_files)
 
 
 # ---------- LocalAI の呼び出し ----------
@@ -333,6 +370,9 @@ def run_shiki(request: str) -> dict:
             return _response(result["error"], results)
         if tool_name == BOOKMARKS_TOOL_NAME and isinstance(result, str):
             return _response(result, results)
+        if tool_name == LIST_SHIKI_TOOLS_NAME and isinstance(result, list):
+            # 一覧はコードが作るので、LLM に書き直させずにそのまま返す。Chat UI はカードにする
+            return {**_response(format_shiki_tools(result), results), "tool_cards": result}
         messages += [
             {"role": "assistant", "content": message.get("content") or "", "tool_calls": [tool_call]},
             {
