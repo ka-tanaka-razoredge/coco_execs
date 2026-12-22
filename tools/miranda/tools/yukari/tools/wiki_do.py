@@ -2,6 +2,8 @@ import os
 from base64 import b64encode
 from xmlrpc.client import ServerProxy, Transport
 
+from .rag import RAG_PAGES
+
 
 DEFAULT_WIKI_DO_URL = "https://razor-edge.net/study/do/dokuwiki_observee/lib/exe/xmlrpc.php"
 
@@ -14,7 +16,12 @@ TOOL_SPEC = {
             "Markdown. If the page name is not known, call action=search first and then "
             "action=get_page for the best candidate. Use put_page only when the user explicitly "
             "asks to write, and write DokuWiki markup. Supported actions: get_page, list_pages, "
-            "search, put_page."
+            "search, put_page. "
+            # llama31 は `#wiki_do` を付けた依頼で、写しのある実例集も wiki_do で読もうとする。YUKARI.md に
+            # 書くより、ここに書くほうが効いた (Hand の依頼で search_do_catalogs を選んだのが 1/3 回 → 3/3 回。実機で確認)
+            "The catalog pages (" + ", ".join(RAG_PAGES) + ") are copied to search_do_catalogs: "
+            "for examples (実例) or requests to choose or pick from a catalog (選ぶ, 見繕う), "
+            "use search_do_catalogs instead of wiki_do."
         ),
         "parameters": {
             "type": "object",

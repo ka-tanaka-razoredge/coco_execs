@@ -82,8 +82,9 @@ def test_nabiki_is_listed_after_miranda_agents(monkeypatch):
     result = coco.ask(coco.AskRequest(query="/tools"))
 
     descendants = [card["name"] for card in result["descendant_cards"]]
-    assert descendants[-1] == "nabiki"
-    nabiki_card = result["descendant_cards"][-1]
+    # Miranda 直属の agent の後 (その後に Shiki 直属の Rachael が続く)
+    assert descendants[descendants.index("yukari") + 1] == "nabiki"
+    nabiki_card = result["descendant_cards"][descendants.index("nabiki")]
     assert nabiki_card["description"] == kyoko.NABIKI_TOOL_SPEC["function"]["description"]
     assert "nabiki" not in [card["name"] for card in result["tool_cards"]]
 

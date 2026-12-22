@@ -9,7 +9,7 @@ coco.py から呼ばれる、Hideko・DokuWiki(Do)・Database razoredge との n
 | `agent.py` | コード | system prompt の組み立て、ツール定義とハンドラ |
 | `configurations/` | LLM | Miranda のプロンプトに渡すもの一式 |
 | `configurations/MIRANDA.md` | LLM | 役割と所轄。`agent.py` が system prompt の先頭に入れる |
-| `knowledge/` | LLM | ドメイン知識(`.yaml` / `.yml` のみ読み込まれる) |
+| `configurations/knowledge/` | LLM | ドメイン知識(`.yaml` / `.yml` のみ読み込まれる) |
 | `tools/` | コード | Miranda が呼ぶ accessor / 配下エージェント |
 | `documents/` | 人間 | 構想・設計メモ。ここに書いた内容は LLM には渡らない |
 
@@ -23,9 +23,10 @@ Coco の LLM 呼び出しに渡す Miranda 関係のツールは `miranda` だ�
 | `hideko` | Hideko(自然言語 → SailingShip JSON) |
 | `generate_discs` | Hideko のツール(`hideko/tools/`)。中身は `hideko` と同じで冗長だが、Andy・Yukari と同じく agent が自分のツールを持つ形にそろえるために置く。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 | `andy` | Andy(自然言語の質問 → read-only SQL → 結果から回答)。Database razoredge の担当 |
-| `yukari` | Yukari(依頼 → `get_tweets` / `wiki_do` を呼ぶ → 結果から回答)。tweets と DokuWiki(Do)の担当 |
+| `yukari` | Yukari(依頼 → `get_tweets` / `wiki_do` / `search_do_catalogs` を呼ぶ → 結果から回答)。tweets と DokuWiki(Do)の担当 |
 | `get_tweets` | Database razoredge.[tweets, tweet_relations] への照会。Yukari のツール(`yukari/tools/`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 | `wiki_do` | DokuWiki(Do)。Yukari のツール(`yukari/tools/`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
+| `search_do_catalogs` | DokuWiki(Do)の実例集(catalog.*)の写しの検索(RAG)。写しは `yukari/configurations/rag/catalogs/`(git の対象外)、取り込み直しは `python -m tools.miranda.tools.yukari.import_rag`。Yukari のツール(`yukari/tools/rag.py`)。Miranda の LLM 呼び出しにも Coco の LLM 呼び出しにも渡さない |
 
 ## /tools による Routing
 

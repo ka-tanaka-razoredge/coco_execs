@@ -50,7 +50,7 @@ HIDEKO_HOST=0.0.0.0 HIDEKO_PORT=8830 HIDEKO_CORS_ORIGINS=http://localhost:3000 .
 
 ### ファイル形式
 
-`configurations/knowledge/` のファイル形式は自由(Miranda の `knowledge/` と違い、`.yaml` に限らない)。
+`configurations/knowledge/` のファイル形式は自由(Miranda の `configurations/knowledge/` と違い、`.yaml` に限らない)。
 推奨する形式は次のとおり。
 
 | 内容 | 形式 | 理由 |

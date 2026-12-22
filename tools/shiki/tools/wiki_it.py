@@ -37,3 +37,8 @@ class WikiIt:
 
     def search(self, keyword):
         return self.server.dokuwiki.search(keyword)
+
+    def get_attachment(self, media):
+        """メディアファイル (例 coco_web_search.html) の中身を bytes で返す。"""
+        data = self.server.wiki.getAttachment(media)
+        return data.data if hasattr(data, "data") else data

@@ -155,7 +155,7 @@ def test_andy_answer_is_returned_without_another_miranda_llm_call(monkeypatch):
     result = coco.run_miranda("Fetch data that is { name: 仰木 彬 } from sailing_ships")
 
     assert len(calls) == 1
-    assert received == [{"question": "{ name: 仰木 彬 }"}]
+    assert received == [{"question": "Fetch data that is { name: 仰木 彬 } from sailing_ships"}]
     assert result["answer"] == "仰木 彬 は 1 件です"
     assert result["query"] == "SELECT 1"
     assert result["rows"] == {"results": [{"id": 821}]}
@@ -174,7 +174,7 @@ def test_list_miranda_tools_lists_yukari_tools_when_asked(monkeypatch):
 
     assert len(calls) == 1
     names = [tool["name"] for tool in result["tool_results"][0]]
-    assert names == ["get_tweets", "wiki_do"]
+    assert names == ["get_tweets", "wiki_do", "search_do_catalogs"]
     assert result["answer"].startswith("Yukari のツール:\n- get_tweets: ")
 
 
@@ -186,3 +186,66 @@ def test_list_miranda_tools_rejects_unknown_agent(monkeypatch):
     result = coco.run_miranda("list bob's tools")
 
     assert "agent must be one of" in result["error"]
+
+
+# ---------- agent には、LLM が書いた依頼文ではなく元の依頼文を渡す ----------
+
+def test_yukari_gets_the_original_request_not_the_llm_copy(monkeypatch):
+    # llama31 は「コーラ」を「カトラ」と書き写し、英語に言い換えた (実機で確認)
+    monkeypatch.setattr(
+        coco,
+        "call_llm",
+        lambda messages, tools=None: tool_call_message("yukari", {"request": "What tweets mention the word カトラ?"}),
+    )
+    received = []
+    monkeypatch.setitem(
+        coco.TOOL_HANDLERS, "yukari", lambda args: received.append(args) or {"answer": "ok", "tool_results": []}
+    )
+
+    coco.run_miranda("コーラという語を含むtweet", agents=["yukari"])
+
+    assert received == [{"request": "コーラという語を含むtweet"}]
+
+
+def test_andy_and_hideko_get_the_original_text(monkeypatch):
+    received = {}
+    monkeypatch.setitem(coco.TOOL_HANDLERS, "andy", lambda args: received.setdefault("andy", args) and {"answer": "ok"})
+    monkeypatch.setitem(coco.TOOL_HANDLERS, "hideko", lambda args: received.setdefault("hideko", args) and [])
+    replies = iter(
+        [
+            tool_call_message("andy", {"question": "how many ships"}),
+            tool_call_message("hideko", {"text": "a ship"}),
+            {"choices": [{"message": {"role": "assistant", "content": "できました"}}]},
+        ]
+    )
+    monkeypatch.setattr(coco, "call_llm", lambda messages, tools=None: next(replies))
+
+    coco.run_miranda("sailing_ships は何件?")
+    # Hideko は Miranda の ReAct (run_tool_react) から呼ばれる
+    coco.run_miranda("帆船の disc を作って")
+
+    assert received["andy"] == {"question": "sailing_ships は何件?"}
+    assert received["hideko"] == {"text": "帆船の disc を作って"}
+
+
+def test_list_miranda_tools_arguments_are_not_replaced(monkeypatch):
+    call = {"function": {"name": "list_miranda_tools", "arguments": '{"agent": "yukari"}'}}
+
+    coco._pass_original_request(call, "list yukari's tools")
+
+    assert call["function"]["arguments"] == '{"agent": "yukari"}'
+
+
+def test_coco_passes_the_original_request_to_miranda(monkeypatch):
+    received = []
+    monkeypatch.setitem(
+        coco.TOOL_HANDLERS, "miranda", lambda args: received.append(args) or {"answer": "ok"}
+    )
+
+    coco._run_miranda_route(
+        "コーラという語を含むtweet",
+        [],
+        {"tool_calls": [{"function": {"name": "miranda", "arguments": '{"request": "tweets about cola"}'}}]},
+    )
+
+    assert received == [{"request": "コーラという語を含むtweet"}]

@@ -55,7 +55,9 @@ class ShikiTests(unittest.TestCase):
         for name in WIKI_IT_TOOLS:
             self.assertNotIn(name, names)
             self.assertNotIn(name, coco.TOOL_HANDLERS)
-        self.assertEqual(set(WIKI_IT_TOOLS), shiki.SHIKI_OWN_TOOL_NAMES)
+        # Shiki 直属の agent (Rachael) も Coco の LLM 呼び出しには渡さない (/tools rachael 用に TOOL_HANDLERS にはある)
+        self.assertNotIn("rachael", names)
+        self.assertEqual(set(WIKI_IT_TOOLS) | {"rachael"}, shiki.SHIKI_OWN_TOOL_NAMES)
 
     def test_shiki_prompt_is_not_in_coco_prompt(self) -> None:
         content = coco.rag_messages("q", [])[0]["content"]
@@ -162,8 +164,10 @@ class ShikiTests(unittest.TestCase):
             result = shiki.run_shiki("list your tools")
         llm.assert_called_once()
         names = [card["name"] for card in result["tool_cards"]]
-        # list_shiki_tools 自身は一覧に入れない
+        # list_shiki_tools 自身は一覧に入れない。配下の agent (Rachael) は agent_cards に出す
         self.assertEqual(sorted(names), sorted(set(WIKI_IT_TOOLS) - {"list_shiki_tools"}))
+        self.assertEqual([card["name"] for card in result["agent_cards"]], ["rachael"])
+        names += ["rachael"]
         self.assertTrue(result["answer"].startswith("Shiki のツール:\n- search_shiki_knowledge: "))
         for name in names:
             self.assertIn(f"- {name}: ", result["answer"])

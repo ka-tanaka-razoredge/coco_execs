@@ -22,6 +22,7 @@ from requests.utils import requote_uri
 
 import yaml
 
+from glossary import annotate as annotate_glossary
 from memory_store import STORE_USAGE, parse_store_command, prepend_memory
 from tools.stable_diffusion import generate_image
 from llm_masking import Masker
@@ -53,11 +54,13 @@ from tools.kyoko.agent import (
     run_kyoko,
 )
 from tools.shiki.agent import (
+    SHIKI_AGENT_HANDLERS,
     SHIKI_AGENT_TOOL,
     SHIKI_AGENT_TOOL_NAME,
     list_knowledge_files as list_shiki_knowledge_files,
     run_shiki,
 )
+from tools.shiki.tools.list_shiki_tools import SHIKI_AGENT_TOOL_LIST
 from tools.sitri.agent import (
     SITRI_AGENT_TOOL,
     SITRI_AGENT_TOOL_NAME,
@@ -929,6 +932,8 @@ TOOL_HANDLERS[KYOKO_AGENT_TOOL_NAME] = lambda args: run_kyoko(args.get("request"
 # Kyoko 直属の agent (Nabiki) は `/tools nabiki <依頼>` から直接呼ぶ
 TOOL_HANDLERS.update(KYOKO_AGENT_HANDLERS)
 TOOL_HANDLERS[SHIKI_AGENT_TOOL_NAME] = lambda args: run_shiki(args.get("request") or "")
+# Shiki 直属の agent (Rachael) は `/tools rachael <依頼>` から直接呼ぶ
+TOOL_HANDLERS.update(SHIKI_AGENT_HANDLERS)
 TOOL_HANDLERS[TRIX_AGENT_TOOL_NAME] = lambda args: run_trix(args.get("request") or "")
 # Sitri を使えるのは `/tools sitri <依頼>` だけ (run_tools_skill が SITRI_FROM_TOOLS_COMMAND_ARG を付けて呼ぶ)。
 # Coco の LLM が選んだときなどは、/tools sitri で指定するよう案内する文を返す
@@ -1544,6 +1549,30 @@ def _agent_passthrough(result) -> dict:
     return response
 
 
+def _pass_original_request(tool_call: dict, request: str, request_args: dict | None = None) -> None:
+    """agent を呼ぶ tool_call の依頼文の引数を、LLM が書いたものから元の依頼文 request に差し替える。
+
+    LLM には「どの agent に渡すか」だけを決めさせる。llama31 は「依頼文をそのまま渡す」と指示しても書き写しを
+    壊す (「コーラ」が「カトラ」になり英語に言い換えられた、別の依頼は「私角がピストを漢安しだ」になった。実機で確認)。
+    元の文を渡すので、用語集 (glossary.py) が添えた言い換えも agent まで届く。
+    request_args は agent 名 → 依頼文の引数名。既定は Miranda 直属の agent (MIRANDA_AGENT_REQUEST_ARGS)。
+    agent でないツールの呼び出しは変えない。
+    """
+    arg_name = (MIRANDA_AGENT_REQUEST_ARGS if request_args is None else request_args).get(
+        tool_call.get("function", {}).get("name")
+    )
+    if arg_name is None:
+        return
+    try:
+        args = json.loads(tool_call["function"].get("arguments") or "{}")
+    except ValueError:
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    args[arg_name] = request
+    tool_call["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
+
+
 def run_miranda(request: str, agents: list[str] | None = None) -> dict:
     """miranda ツール: Miranda に依頼を渡し、Miranda 自身のツールで ReAct を回して答えを返す。
 
@@ -1575,6 +1604,8 @@ def run_miranda(request: str, agents: list[str] | None = None) -> dict:
         return {"tool_name": "miranda", "error": llm_error}
 
     tool_calls = message.get("tool_calls") or []
+    if tool_calls:
+        _pass_original_request(tool_calls[0], request)
     if tool_calls and tool_calls[0]["function"]["name"] == "list_miranda_tools":
         # 一覧はコードが作るので、LLM に書き直させずにそのまま返す (呼び出しを 1 回減らす)。
         # agent に andy / yukari が来たら、その agent のツールを返す
@@ -2072,8 +2103,9 @@ def _available_tool_lists() -> dict[str, dict]:
     tools = {tool["function"]["name"]: tool for tool in LLM_TOOL_LIST}
     # Miranda 直属の agent は Coco の LLM 呼び出しには渡さないが、/tools では指定できる (Routing)
     tools.update({tool["function"]["name"]: tool for tool in MIRANDA_AGENT_TOOL_LIST})
-    # Kyoko 直属の agent (Nabiki) も同じ
+    # Kyoko 直属の agent (Nabiki) と Shiki 直属の agent (Rachael) も同じ
     tools.update({tool["function"]["name"]: tool for tool in KYOKO_AGENT_TOOL_LIST})
+    tools.update({tool["function"]["name"]: tool for tool in SHIKI_AGENT_TOOL_LIST})
     if CANVA_REST_ENABLED:
         tools.update({tool["function"]["name"]: tool for tool in CANVA_TOOL_LIST})
     return {name: tool for name, tool in tools.items() if name in TOOL_HANDLERS}
@@ -2098,12 +2130,15 @@ def _tool_cards(tools: dict[str, dict]) -> list[dict]:
 
 # Coco 直属の agent。/tools の一覧の 1 段目 (agent_cards) にこの順で出す
 COCO_DIRECT_AGENTS = ["miranda", "shiki", "sitri", "kyoko", "daz", "trix"]
-# Coco から見て孫以下の agent (Miranda 直属、Kyoko 直属の順)。/tools の一覧の 3 段目 (descendant_cards) に出す
+# Coco から見て孫以下の agent (Miranda 直属、Kyoko 直属、Shiki 直属の順)。/tools の一覧の 3 段目 (descendant_cards) に出す
 COCO_DESCENDANT_AGENTS = [
-    tool["function"]["name"] for tool in (*MIRANDA_AGENT_TOOL_LIST, *KYOKO_AGENT_TOOL_LIST)
+    tool["function"]["name"]
+    for tool in (*MIRANDA_AGENT_TOOL_LIST, *KYOKO_AGENT_TOOL_LIST, *SHIKI_AGENT_TOOL_LIST)
 ]
 # 自分で答えを書いて返す Kyoko 直属の agent。/tools で指定されたら、Coco のプロンプトで LLM を呼ばずに渡す
 KYOKO_DESCENDANT_AGENTS = {tool["function"]["name"] for tool in KYOKO_AGENT_TOOL_LIST}
+# Shiki 直属の agent (Rachael) も同じ
+SHIKI_DESCENDANT_AGENTS = {tool["function"]["name"] for tool in SHIKI_AGENT_TOOL_LIST}
 
 # ツール一覧のカードの段 (Chat UI はこの順に並べ、段の間に separator を引く)
 TOOL_CARD_GROUPS = ("agent_cards", "tool_cards", "descendant_cards")
@@ -2227,8 +2262,9 @@ def run_tools_skill(query: str) -> dict | None:
         # Sitri はここ (`/tools sitri <依頼>`) からだけ使える
         extra_args = {SITRI_FROM_TOOLS_COMMAND_ARG: True} if names[0] == SITRI_AGENT_TOOL_NAME else None
         return {"skill": "tools", "tools": names, **_run_answering_agent(names[0], user_input, extra_args)}
-    if len(names) == 1 and names[0] in KYOKO_DESCENDANT_AGENTS:
-        # Kyoko 直属の agent (Nabiki) も自分で答えを書くので、Kyoko も Coco のプロンプトの LLM も通さずに渡す
+    if len(names) == 1 and names[0] in KYOKO_DESCENDANT_AGENTS | SHIKI_DESCENDANT_AGENTS:
+        # Kyoko 直属の agent (Nabiki) と Shiki 直属の agent (Rachael) も自分で答えを書くので、
+        # 親の agent も Coco のプロンプトの LLM も通さずに渡す
         return {"skill": "tools", "tools": names, **_run_answering_agent(names[0], user_input)}
     agents = [name for name in names if name != "miranda"]
     if agents and set(agents) <= MIRANDA_AGENT_NAMES:
@@ -2273,7 +2309,9 @@ def run_tools_skill(query: str) -> dict | None:
         tool_call = tool_calls[0]
         tool_name = tool_call["function"]["name"]
 
-        if tool_name in names and (tool_name in ANSWERING_AGENTS or tool_name in KYOKO_DESCENDANT_AGENTS):
+        if tool_name in names and (
+            tool_name in ANSWERING_AGENTS or tool_name in KYOKO_DESCENDANT_AGENTS | SHIKI_DESCENDANT_AGENTS
+        ):
             # DAZ / Shiki は答えの文まで返す (DAZ は確認画面 confirmation も返す) ので、そのまま返す
             return {"skill": "tools", "tools": names, **_run_answering_agent(tool_name, user_input)}
 
@@ -2655,8 +2693,12 @@ def _run_answering_agent_route(user_input: str, messages: list[dict], msg: dict)
 
 
 def _run_miranda_route(user_input: str, messages: list[dict], msg: dict) -> dict:
-    """Miranda は自分で ReAct を回して答えるので、Coco のプロンプトで LLM を呼んでまとめ直さない。"""
+    """Miranda は自分で ReAct を回して答えるので、Coco のプロンプトで LLM を呼んでまとめ直さない。
+
+    Miranda に渡す依頼文は、Coco の LLM が書いたものではなく元の依頼文にする (_pass_original_request)。
+    """
     tool_call = msg["tool_calls"][0]
+    _pass_original_request(tool_call, user_input, {"miranda": "request"})
     args = json.loads(tool_call["function"]["arguments"])
     result = execute_tool("miranda", args)
     answer = result.get("answer") or result.get("error") or ""
@@ -2748,6 +2790,9 @@ TOOL_ROUTES = {
 
 
 def _ask(req: AskRequest):
+    # 用語集 (knowledge/glossary/glossary.md) の語に言い換えを添える。slash command を含むすべての入力が対象で、
+    # Coco の LLM にも、Miranda などの agent に渡る依頼文にも入る
+    req.query = annotate_glossary(req.query)
     skill_match = match_prompt_skill(req.query)
     if skill_match is not None:
         skill_result = run_skill(req.query, *skill_match)
