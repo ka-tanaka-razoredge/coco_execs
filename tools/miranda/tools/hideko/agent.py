@@ -3,7 +3,7 @@
 LocalAI / LLM とのやり取り (会話の組み立て、呼び出し、不正な出力のときの再生成) はこのファイルに集める。
 LLM に触れない処理 (設定の読み込み、JSON の取り出し、HTML の除去、disc の正規化) は helpers/ にある。
 
-流れ: 会話を組み立てる (system prompt + 変換例 + 入力) → LocalAI で生成 → JSON を取り出す
+流れ: 会話を組み立てる (system prompt + 変換例 + 入力。変換例は pinned のものと、入力に embedding が近いもの) → LocalAI で生成 → JSON を取り出す
 (失敗したら1回だけ再生成) → 後処理 (Foundation 1つに包む、Sail/Disc のペアの位置をそろえる、
 identifier の振り直し、数値の正規化、危険な HTML の除去)。
 何を作るか (create・空の入力なら default SailingShip など) は、プロンプトと変換例で LLM に任せる。
@@ -20,6 +20,7 @@ import requests
 
 from .helpers.configuration_loader import build_system_prompt, load_examples
 from .helpers.disc_normalizer import normalize_discs, normalize_without_sb
+from .helpers.example_index import rank_examples
 from .helpers.json_extractor import parse_discs
 
 
@@ -65,7 +66,12 @@ TOOL_SPEC = {
 def build_messages(text: str, char_limit: int | None = None) -> list[dict]:
     """system prompt、変換例(user / assistant の会話)、ユーザーの入力の順に並べる。
 
-    変換例は文字数の上限に収まる分だけ、examples.json の先頭から入れる。
+    変換例は文字数の上限に収まる分だけ入れる。
+    1. pinned の例: 入力が何でも入れる(ファイル名の順。収まらないものは飛ばす)
+    2. ほかの例: 入力との embedding の類似度が高い順に、収まらなくなるまで入れる。
+       会話の中では、いちばん近い例を最後(ユーザーの入力の直前)に置く。
+       inputs に言い方が複数ある例は、入力にいちばん近い言い方を1つだけ会話に入れる(文字数もその言い方で数える)。
+       類似度で並べられないとき(インデックスがない、embedding サーバに届かないなど)はファイル名の順。
     """
     if char_limit is None:
         char_limit = int(os.environ.get("HIDEKO_PROMPT_CHAR_LIMIT") or DEFAULT_PROMPT_CHAR_LIMIT)
@@ -75,15 +81,33 @@ def build_messages(text: str, char_limit: int | None = None) -> list[dict]:
     if used > char_limit:
         logger.warning("Hideko prompt is %d chars (limit %d); examples are skipped.", used, char_limit)
 
-    messages = [{"role": "system", "content": system_prompt}]
-    for example in load_examples():
-        output = json.dumps(example["output"], ensure_ascii=False)
-        if used + len(example["input"]) + len(output) > char_limit:
+    examples = load_examples()
+    ranked = rank_examples(text, [example for example in examples if not example["pinned"]])
+    others = ranked if ranked is not None else [example for example in examples if not example["pinned"]]
+
+    def cost(example: dict) -> int:
+        return len(example["input"]) + len(json.dumps(example["output"], ensure_ascii=False))
+
+    pinned = []
+    for example in examples:
+        if example["pinned"] and used + cost(example) <= char_limit:
+            used += cost(example)
+            pinned.append(example)
+    chosen = []
+    for example in others:
+        if used + cost(example) > char_limit:
             break
-        used += len(example["input"]) + len(output)
+        used += cost(example)
+        chosen.append(example)
+    if ranked is not None:
+        chosen.reverse()
+    logger.info("Hideko examples: %s", [example["id"] for example in pinned + chosen])
+
+    messages = [{"role": "system", "content": system_prompt}]
+    for example in pinned + chosen:
         messages += [
             {"role": "user", "content": example["input"]},
-            {"role": "assistant", "content": output},
+            {"role": "assistant", "content": json.dumps(example["output"], ensure_ascii=False)},
         ]
     messages.append({"role": "user", "content": text})
     return messages

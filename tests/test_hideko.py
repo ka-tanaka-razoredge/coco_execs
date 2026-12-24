@@ -14,8 +14,24 @@ from tools.miranda.tools.hideko import agent as hideko
 from tools.miranda.tools.hideko import server as hideko_server
 from tools.miranda.tools.hideko.helpers import configuration_loader as loader
 from tools.miranda.tools.hideko.helpers import disc_normalizer as normalizer
+from tools.miranda.tools.hideko.helpers import example_index
 from tools.miranda.tools.hideko.helpers import html_sanitizer as sanitizer
 from tools.miranda.tools.hideko.helpers import json_extractor as extractor
+
+
+_index_patch = None
+
+
+def setUpModule() -> None:
+    # 実機のインデックスと embedding サーバを使わない(並べ替えなし = ファイル名の順)。
+    # 並べ替えを確かめるテストは、インデックスのパスと embed を自分で差し替える
+    global _index_patch
+    _index_patch = patch.object(example_index, "INDEX_FILE", Path(tempfile.gettempdir()) / "hideko-no-index.json")
+    _index_patch.start()
+
+
+def tearDownModule() -> None:
+    _index_patch.stop()
 
 
 def _llm_response(content: str) -> MagicMock:
@@ -36,8 +52,8 @@ def _unreachable_url() -> str:
 
 
 def _example_output(text: str):
-    """examples.json の変換例のうち、入力が text のものの出力を返す。"""
-    [output] = [example["output"] for example in loader.load_examples() if example["input"] == text]
+    """変換例 (configurations/examples/) のうち、入力が text のものの出力を返す。"""
+    [output] = [example["output"] for example in loader.load_examples() if text in example["inputs"]]
     return output
 
 
@@ -70,7 +86,7 @@ class HidekoPromptTests(unittest.TestCase):
         self.assertIn("<!-- rules/html.md -->", prompt)
         self.assertIn("<!-- knowledge/disc-types.md -->", prompt)
         # 変換例は system prompt ではなく会話として渡す
-        self.assertNotIn("examples.json -->", prompt)
+        self.assertNotIn("<!-- examples/", prompt)
 
     def test_system_prompt_skips_zone_identifier_and_human_documents(self) -> None:
         prompt = loader.build_system_prompt()
@@ -95,6 +111,9 @@ class HidekoPromptTests(unittest.TestCase):
                 continue
             foundation = first
             self.assertEqual(foundation["type"], "Foundation")
+            if any(disc.get("type") == "Cable" for disc in foundation["discs"]):
+                # Inheritance (Disc → Cable → Disc) の例は指定された形のまま書いてある(2つ目の Disc は後処理で left 116 になる)
+                continue
             # 変換例は後処理を通しても位置が変わらない(仕様どおりに書かれている)
             expected = [(disc["left"], disc["top"]) for disc in foundation["discs"]]
             [normalized] = normalizer.normalize_discs([foundation])
@@ -104,6 +123,145 @@ class HidekoPromptTests(unittest.TestCase):
         base = len(loader.build_system_prompt()) + len("入力")
         self.assertEqual(len(hideko.build_messages("入力", char_limit=base)), 2)
         self.assertEqual(len(hideko.build_messages("入力", char_limit=0)), 2)
+
+    def test_examples_are_one_file_each_with_pinned_defaults(self) -> None:
+        examples = loader.load_examples()
+        ids = [example["id"] for example in examples]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(ids), len(set(ids)))
+        # create・指定なし(default SailingShip)は入力が何でも渡す
+        self.assertEqual({e["input"] for e in examples if e["pinned"]}, {"create", hideko.EMPTY_INPUT_TEXT})
+
+    def test_example_inputs_is_list_of_strings(self) -> None:
+        output = {"discs": [{"type": "Sail"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            examples_dir = Path(directory)
+            for name, body in [("01-one", {"inputs": ["a"], "output": output}),
+                               ("02-two", {"inputs": ["b", "c"], "output": output}),
+                               ("03-empty", {"inputs": [], "output": output}),
+                               ("04-mixed", {"inputs": ["d", 1], "output": output}),
+                               ("05-string", {"inputs": "e", "output": output}),
+                               ("06-old-key", {"input": ["f"], "output": output})]:
+                (examples_dir / f"{name}.json").write_text(json.dumps(body), encoding="utf-8")
+            with patch.object(loader, "EXAMPLES_DIR", examples_dir), \
+                    self.assertLogs(loader.logger, "WARNING") as logs:
+                examples = loader.load_examples()
+        self.assertEqual([(e["id"], e["inputs"], e["input"]) for e in examples],
+                         [("01-one", ["a"], "a"), ("02-two", ["b", "c"], "b")])
+        self.assertEqual(len(logs.output), 4)
+
+
+def _example(id_: str, text, pinned: bool = False) -> dict:
+    """load_examples と同じ形の変換例。text は文字列か言い方の配列。"""
+    inputs = [text] if isinstance(text, str) else list(text)
+    return {"id": id_, "inputs": inputs, "input": inputs[0], "output": {"discs": [{"type": "Sail"}]}, "pinned": pinned}
+
+
+def _fake_embed(texts, timeout=None):
+    """文字の種類で決まる2次元ベクトル(英字なら x 軸、それ以外なら y 軸)。"""
+    return [[1.0, 0.0] if text.isascii() else [0.0, 1.0] for text in texts]
+
+
+class HidekoExampleRankingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.index_file = Path(self.tmp.name) / "indexes" / "examples.embeddings.json"
+        self.examples = [_example("01-en", "apple"), _example("02-ja", "りんご"),
+                         _example("03-pin", "create", pinned=True)]
+        patches = [
+            patch.object(example_index, "INDEX_FILE", self.index_file),
+            patch.object(loader, "load_examples", return_value=self.examples),
+            patch.object(hideko, "load_examples", return_value=self.examples),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def _inputs(self, text: str, **kwargs) -> list[str]:
+        messages = hideko.build_messages(text, char_limit=100_000, **kwargs)
+        return [m["content"] for m in messages[1:-1:2]]
+
+    def test_build_index_writes_hashes_and_vectors(self) -> None:
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            index = example_index.build_index(self.examples)
+        saved = json.loads(self.index_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved, index)
+        self.assertEqual(saved["model"], example_index.DEFAULT_EMBEDDING_MODEL)
+        self.assertEqual([item["id"] for item in saved["items"]], ["01-en", "02-ja", "03-pin"])
+        self.assertEqual(saved["items"][1]["inputs"], [{"sha256": example_index.input_hash("りんご"), "embedding": [0.0, 1.0]}])
+
+    def test_list_input_uses_closest_phrasing(self) -> None:
+        self.examples[0] = _example("01-both", ["apple", "りんご"])
+        self.examples[1] = _example("02-ja", "みかん")
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            index = example_index.build_index(self.examples)
+            self.assertEqual(len(index["items"][0]["inputs"]), 2)
+            # 英字の入力には "apple"、日本語の入力には "りんご" を入れる(元の例は変えない)
+            self.assertEqual(self._inputs("orange"), ["create", "みかん", "apple"])
+            self.assertEqual(self._inputs("ぶどう"), ["create", "みかん", "りんご"])
+            self.assertEqual(self.examples[0]["input"], "apple")
+            # 言い方を足したら作り直すまで類似度を付けない(並べた例の後ろ = 会話では前。言い方は先頭)
+            self.examples[0] = _example("01-both", ["apple", "りんご", "林檎"])
+            with self.assertLogs(example_index.logger, "WARNING") as logs:
+                self.assertEqual(self._inputs("ぶどう"), ["create", "apple", "みかん"])
+        self.assertIn("01-both", logs.output[0])
+        # 並べ替えられないときはファイル名の順で、言い方は先頭
+        self.index_file.unlink()
+        self.assertEqual(self._inputs("ぶどう"), ["create", "apple", "みかん"])
+
+    def test_closest_example_comes_last_and_pinned_first(self) -> None:
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            example_index.build_index(self.examples)
+            # 日本語の入力: いちばん近い「りんご」が最後(入力の直前)
+            self.assertEqual(self._inputs("みかん"), ["create", "apple", "りんご"])
+            self.assertEqual(self._inputs("orange"), ["create", "りんご", "apple"])
+
+    def test_limit_keeps_pinned_and_most_similar(self) -> None:
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            example_index.build_index(self.examples)
+            base = len(loader.build_system_prompt()) + len("みかん")
+            one = len("create") + len(json.dumps(self.examples[0]["output"], ensure_ascii=False))
+            # pinned と、いちばん近い1件だけが収まる
+            messages = hideko.build_messages("みかん", char_limit=base + one + len("りんご") + one - len("create"))
+        self.assertEqual([m["content"] for m in messages[1:-1:2]], ["create", "りんご"])
+
+    def test_falls_back_to_file_order_without_index_or_server(self) -> None:
+        # インデックスがない: embedding も呼ばない
+        with patch.object(example_index, "embed") as embed:
+            self.assertEqual(self._inputs("みかん"), ["create", "apple", "りんご"])
+        embed.assert_not_called()
+        # embedding サーバに届かない: ファイル名の順(生成は止めない)
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            example_index.build_index(self.examples)
+        with patch.object(example_index.requests, "post", side_effect=example_index.requests.ConnectionError("down")), \
+                self.assertLogs(example_index.logger, "WARNING"):
+            self.assertEqual(self._inputs("みかん"), ["create", "apple", "りんご"])
+        # インデックスと違うモデル: 並べ替えない
+        with patch.dict(example_index.os.environ, {"HIDEKO_EMBEDDING_MODEL": "other"}), \
+                patch.object(example_index, "embed") as embed, \
+                self.assertLogs(example_index.logger, "WARNING"):
+            self.assertEqual(self._inputs("orange"), ["create", "apple", "りんご"])
+        embed.assert_not_called()
+
+    def test_changed_or_new_examples_go_after_ranked_ones(self) -> None:
+        with patch.object(example_index, "embed", side_effect=_fake_embed):
+            example_index.build_index(self.examples)
+            self.examples[0] = _example("01-en", "banana")  # input を変えたがインデックスは古い
+            self.examples.append(_example("04-new", "ぶどう"))  # インデックスにない
+            with self.assertLogs(example_index.logger, "WARNING") as logs:
+                self.assertEqual(self._inputs("みかん"), ["create", "ぶどう", "banana", "りんご"])
+        self.assertIn("01-en, 04-new", logs.output[0])
+
+    def test_embed_posts_openai_request_and_normalizes(self) -> None:
+        response = MagicMock()
+        response.json.return_value = {"data": [{"index": 1, "embedding": [0, 2]}, {"index": 0, "embedding": [3, 4]}]}
+        with patch.object(example_index.requests, "post", return_value=response) as post:
+            vectors = example_index.embed(["a", "b"])
+        self.assertEqual(vectors, [[0.6, 0.8], [0.0, 1.0]])
+        self.assertEqual(post.call_args.args[0], example_index.DEFAULT_EMBEDDING_URL)
+        self.assertEqual(post.call_args.kwargs["json"], {"model": "bge-m3", "input": ["a", "b"]})
+        self.assertEqual(post.call_args.kwargs["timeout"], example_index.DEFAULT_EMBEDDING_TIMEOUT_SECONDS)
 
 
 class HidekoParseTests(unittest.TestCase):
@@ -352,6 +510,23 @@ class HidekoGenerateTests(unittest.TestCase):
             post.assert_called_once()
             self.assertEqual(post.call_args.kwargs["json"]["messages"][-1],
                              {"role": "user", "content": hideko.EMPTY_INPUT_TEXT})
+
+    def test_inheritance_goes_to_llm_and_is_normalized(self) -> None:
+        # Inheritance(抽象と具体の関係)もコードで特別扱いせず LLM に任せ、後処理も通す
+        self.assertIn("<!-- knowledge/inheritance.md -->", loader.build_system_prompt())
+        example = _example_output("Inheritance")
+        [foundation] = example["discs"]
+        self.assertEqual([d["type"] for d in foundation["discs"]], ["Disc", "Cable", "Disc"])
+        self.assertEqual(foundation["discs"][0]["z"], 100)  # 1つ目が抽象
+        with patch.object(hideko.requests, "post", return_value=_llm_response(json.dumps(example))) as post:
+            [normalized] = hideko.generate_discs("Inheritance")
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["json"]["messages"][-1], {"role": "user", "content": "Inheritance"})
+        self.assertEqual((normalized["type"], normalized["identifier"]), ("Foundation", "id-lane-1"))
+        self.assertEqual(
+            [(d["type"], d["identifier"], d["left"], d["top"]) for d in normalized["discs"]],
+            [("Disc", "id-1", 0, 0), ("Cable", "id-2", 0, 0), ("Disc", "id-3", 116, 0)],
+        )
 
     def test_rejects_non_string_text(self) -> None:
         with self.assertRaises(ValueError):

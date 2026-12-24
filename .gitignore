@@ -1,6 +1,10 @@
 .env
 knowledge
 rag
+# Hideko の変換例 (knowledge/ や rag/ と同じく git の対象外)
+tools/miranda/tools/hideko/configurations/examples/
+# Hideko の変換例から作る embedding インデックス (build_example_index.py で作り直す)
+tools/miranda/tools/hideko/indexes/
 .venv/
 __pycache__/
 *.pyc

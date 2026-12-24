@@ -59,7 +59,7 @@
 この集計から、生成に必要な部分だけを `configurations/` に移した。
 - 生成で目指す形(Foundation を器にする現行の書き方): `configurations/knowledge/README.md`
 - 書き方の揺れを持ち込まないためのルール: `configurations/rules/normalization.md`
-- 変換例: `configurations/knowledge/examples.json`(自然言語 → 既定の形)
+- 変換例: `configurations/examples/*.json`(自然言語 → 既定の形。1件1ファイル)
 
 実データの代表例(13隻、type ごとに最小のもの)は `documents/examples-real-data.json` に置き、LLM には渡さない。
 few-shot に入れると、llama31 がこの例を丸写しし、既定の形(Foundation 1つ、Sail と Disc のペア)に従わなかったため(2026-12-03 に実機で確認)。
