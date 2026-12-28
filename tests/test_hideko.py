@@ -87,6 +87,8 @@ class HidekoPromptTests(unittest.TestCase):
         self.assertIn("<!-- knowledge/disc-types.md -->", prompt)
         # 変換例は system prompt ではなく会話として渡す
         self.assertNotIn("<!-- examples/", prompt)
+        # knowledge/on_demand/ は必要なときだけ build_messages が足す
+        self.assertNotIn("<!-- knowledge/on_demand/", prompt)
 
     def test_system_prompt_skips_zone_identifier_and_human_documents(self) -> None:
         prompt = loader.build_system_prompt()
@@ -262,6 +264,110 @@ class HidekoExampleRankingTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[0], example_index.DEFAULT_EMBEDDING_URL)
         self.assertEqual(post.call_args.kwargs["json"], {"model": "bge-m3", "input": ["a", "b"]})
         self.assertEqual(post.call_args.kwargs["timeout"], example_index.DEFAULT_EMBEDDING_TIMEOUT_SECONDS)
+
+
+class HidekoOnDemandKnowledgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        directory = Path(self.tmp.name)
+        (directory / "alpha.md").write_text("---\nkeywords: Alpha, 甲\n---\n\nALPHA BODY\n", encoding="utf-8")
+        (directory / "beta.md").write_text("BETA BODY\n", encoding="utf-8")  # keywords なし: 変換例からだけ入る
+        (directory / "notes.txt").write_text("not knowledge", encoding="utf-8")
+        # _fake_embed では日本語の例どうし・英字の例どうしが同点になり、同点はファイル名の順
+        self.examples = [
+            {**_example("01-plain", "ふつう"), "knowledge": []},
+            {**_example("02-beta", "べーた"), "knowledge": ["beta", "missing"]},
+            {**_example("03-one", "one"), "knowledge": []},
+            {**_example("04-two", "two"), "knowledge": []},
+            {**_example("05-three", "three"), "knowledge": []},
+        ]
+        patches = [
+            patch.object(loader, "ON_DEMAND_DIR", directory),
+            patch.object(hideko, "load_examples", return_value=self.examples),
+            patch.object(example_index, "INDEX_FILE", directory / "examples.embeddings.json"),
+            patch.object(example_index, "embed", side_effect=_fake_embed),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        example_index.build_index(self.examples)
+
+    def _system(self, text: str, char_limit: int = 100_000) -> str:
+        return hideko.build_messages(text, char_limit=char_limit)[0]["content"]
+
+    def test_loads_sections_without_front_matter(self) -> None:
+        items = loader.load_on_demand_knowledge()
+        self.assertEqual([(i["id"], i["keywords"]) for i in items], [("alpha", ["Alpha", "甲"]), ("beta", [])])
+        self.assertEqual(items[0]["section"], "<!-- knowledge/on_demand/alpha.md -->\nALPHA BODY")
+
+    def test_keyword_adds_section(self) -> None:
+        for text in ("alpha を使う", "ALPHA", "甲の形"):
+            with self.subTest(text=text):
+                self.assertIn("ALPHA BODY", self._system(text))
+        # 英数字の語は語の一部としては数えない
+        self.assertNotIn("ALPHA BODY", self._system("alphabet"))
+
+    def test_near_example_adds_its_knowledge(self) -> None:
+        # 日本語の入力: 02-beta は上位 3 件(01, 02, 03)に入る
+        with self.assertLogs(hideko.logger, "WARNING") as logs:
+            self.assertIn("BETA BODY", self._system("ぺ"))
+        self.assertIn("missing", logs.output[0])
+        # 変換例が枠に収まらなければ、その例の知識も入らない
+        base = len(loader.build_system_prompt()) + len("ぺ")
+        with self.assertLogs(hideko.logger, "WARNING"):
+            system = self._system("ぺ", char_limit=base)
+        self.assertNotIn("BETA BODY", system)
+
+    def test_example_outside_top_ranks_adds_no_knowledge(self) -> None:
+        # 英字の入力: 上位 3 件は 03〜05。02-beta は枠に入っても知識を付けない
+        self.assertEqual(hideko.KNOWLEDGE_EXAMPLE_RANK, 3)
+        with self.assertLogs(hideko.logger, "WARNING"):
+            messages = hideko.build_messages("x", char_limit=100_000)
+        self.assertIn("べーた", [m["content"] for m in messages[1:-1:2]])
+        self.assertNotIn("BETA BODY", messages[0]["content"])
+
+    def test_pinned_example_adds_knowledge_regardless_of_rank(self) -> None:
+        self.examples.append({**_example("06-pin", "create", pinned=True), "knowledge": ["beta"]})
+        with self.assertLogs(hideko.logger, "WARNING"):
+            self.assertIn("BETA BODY", self._system("x"))
+
+    def test_unranked_examples_add_no_knowledge(self) -> None:
+        with patch.object(example_index, "embed", side_effect=RuntimeError("down")), \
+                self.assertLogs(hideko.logger, "WARNING"):
+            messages = hideko.build_messages("ぺ", char_limit=100_000)
+        self.assertIn("べーた", [m["content"] for m in messages[1:-1:2]])
+        self.assertNotIn("BETA BODY", messages[0]["content"])
+
+    def test_example_cost_includes_its_knowledge(self) -> None:
+        base = len(loader.build_system_prompt()) + len("ぺ")
+        output = len(json.dumps(self.examples[0]["output"], ensure_ascii=False))
+        section = len(loader.load_on_demand_knowledge()[1]["section"]) + 2
+        plain = len("ふつう") + output
+        beta = len("べーた") + output + section
+        # 会話の中では、いちばん近い例が最後(入力の直前)
+        for limit, expected in ((base + plain + beta - 1, ["ふつう"]), (base + plain + beta, ["べーた", "ふつう"])):
+            with self.subTest(limit=limit), self.assertLogs(hideko.logger, "WARNING"):
+                messages = hideko.build_messages("ぺ", char_limit=limit)
+            self.assertEqual([m["content"] for m in messages[1:-1:2]], expected)
+            self.assertLessEqual(sum(len(m["content"]) for m in messages), limit)
+
+
+class HidekoOnDemandConfigurationTests(unittest.TestCase):
+    def test_real_on_demand_knowledge(self) -> None:
+        ids = [item["id"] for item in loader.load_on_demand_knowledge()]
+        self.assertEqual(ids, ["dcoml", "inheritance", "ready-made"])
+        self.assertIn("<!-- knowledge/on_demand/dcoml.md -->", hideko.build_messages("Dcoml を作る")[0]["content"])
+        self.assertIn("<!-- knowledge/on_demand/ready-made.md -->",
+                      hideko.build_messages("Matrix で議論を整理")[0]["content"])
+        # 既定の形の入力は、どの知識の keywords にも当たらない(入るのは、知識を書いた変換例が選ばれたときだけ)
+        for item in loader.load_on_demand_knowledge():
+            self.assertFalse(loader.mentions("買い物リスト：牛乳、卵、パン", item["keywords"]))
+
+    def test_examples_name_existing_knowledge(self) -> None:
+        ids = {item["id"] for item in loader.load_on_demand_knowledge()}
+        for example in loader.load_examples():
+            self.assertLessEqual(set(example["knowledge"]), ids, example["id"])
 
 
 class HidekoParseTests(unittest.TestCase):
@@ -513,7 +619,8 @@ class HidekoGenerateTests(unittest.TestCase):
 
     def test_inheritance_goes_to_llm_and_is_normalized(self) -> None:
         # Inheritance(抽象と具体の関係)もコードで特別扱いせず LLM に任せ、後処理も通す
-        self.assertIn("<!-- knowledge/inheritance.md -->", loader.build_system_prompt())
+        self.assertIn("<!-- knowledge/on_demand/inheritance.md -->",
+                      hideko.build_messages("Inheritance", char_limit=100_000)[0]["content"])
         example = _example_output("Inheritance")
         [foundation] = example["discs"]
         self.assertEqual([d["type"] for d in foundation["discs"]], ["Disc", "Cable", "Disc"])

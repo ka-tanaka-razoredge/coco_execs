@@ -12,6 +12,11 @@ MISSPELLED_IDENTIFIER_KEYS = ("idenfitier", "identifieer", "identifer", "indenti
 # 1組目は left 0、2組目は left 116、以降も 116 ずつ。ペアの Sail と Disc は同じ left。top はすべて 0
 PAIR_TYPES = {"Sail", "Disc"}
 PAIR_LEFT_STEP = 116
+# 仕様 (HIDEKO.md): Disc を縦列・横列に並べるよう指定されたときの位置。
+# 縦列は top 0, 20, 40, 60, 80、横列は left 16, 132, 248, 364。
+# このどれかが出ていたら(top 0 はペア配置と同じなので数えない)、ペア配置で上書きしない
+GRID_TOPS = {20, 40, 60, 80}
+GRID_LEFTS = {16, 132, 248, 364}
 # 仕様: Magazine / PastOrFuture の discs は配列の配列 ([[disc, …], …])
 NESTED_DISCS_TYPES = {"Magazine", "PastOrFuture"}
 DEFAULT_FOUNDATION ={"type": "Foundation", "identifier": "id-lane-", "top": 0, "left": 0}
@@ -39,12 +44,25 @@ class _IdentifierCounter:
         return f"id-{self.discs}"
 
 
+def _has_grid_positions(discs: list) -> bool:
+    """Foundation 直下の Sail / Disc に、縦列・横列の位置 (GRID_TOPS / GRID_LEFTS) があるか。"""
+    for disc in discs:
+        if not isinstance(disc, dict) or disc.get("type") not in PAIR_TYPES:
+            continue
+        if disc.get("top") in GRID_TOPS or disc.get("left") in GRID_LEFTS:
+            return True
+    return False
+
+
 def _align_pairs(discs: list) -> None:
     """Foundation 直下の Sail / Disc を仕様の位置にそろえる。
 
     i 組目(0 始まり)の Sail と Disc は、どちらも left = 116 × i、top = 0。
     Sail が来たら新しい組を始める。Sail のない Disc や、既に Disc がある組の Disc も新しい組にする。
+    縦列・横列の位置が出ているとき(_has_grid_positions)は、何も書き換えない。
     """
+    if _has_grid_positions(discs):
+        return
     pair_index = -1
     pair_has_disc = True
     for disc in discs:

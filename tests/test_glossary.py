@@ -75,11 +75,11 @@ def test_ask_annotates_every_input_before_anything_else(tmp_path, monkeypatch):
 
     monkeypatch.setattr(coco, "match_prompt_skill", fake_match_prompt_skill)
 
-    for query in ("お茶菓子を見繕って", "/tools yukari #search_do_catalogs smash の実例を見繕って"):
+    for query in ("お茶菓子を見繕って", "/tools yukari #search_knowledge_on_demand smash の実例を見繕って"):
         with pytest.raises(Stop):
             coco._ask(coco.AskRequest(query=query))
 
     assert seen == [
         "お茶菓子を見繕って（見繕う: ふさわしいものを選んで揃える）",
-        "/tools yukari #search_do_catalogs smash の実例を見繕って（見繕う: ふさわしいものを選んで揃える）",
+        "/tools yukari #search_knowledge_on_demand smash の実例を見繕って（見繕う: ふさわしいものを選んで揃える）",
     ]

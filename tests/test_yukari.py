@@ -13,15 +13,16 @@ from tools.miranda.tools.yukari.tools import rag
 
 @pytest.fixture(autouse=True)
 def empty_rag_dir(tmp_path, monkeypatch):
-    """本物の実例集の写し (configurations/rag/catalogs/) を読まないよう、空のフォルダにする。"""
+    """本物の configurations/knowledge_on_demand/ (実例集の写しなど) を読まないよう、空のフォルダにする。"""
     directory = tmp_path / "rag"
-    monkeypatch.setattr(rag, "RAG_DIR", directory)
+    monkeypatch.setattr(rag, "KNOWLEDGE_ON_DEMAND_DIR", directory)
+    monkeypatch.setattr(rag, "RAG_DIR", directory / "catalogs")
     return directory
 
 
 def test_registered_as_miranda_tool():
     names = [tool["function"]["name"] for tool in coco.LLM_TOOL_LIST]
-    for name in ("yukari", "get_tweets", "wiki_do", "search_do_catalogs"):
+    for name in ("yukari", "get_tweets", "wiki_do", "search_knowledge_on_demand"):
         # Coco の LLM 呼び出しには渡さない (Coco は miranda に依頼するだけ)
         assert name not in names
         assert name in miranda.MIRANDA_TOOL_HANDLERS
@@ -29,7 +30,7 @@ def test_registered_as_miranda_tool():
     assert "yukari" in miranda.MIRANDA_OWN_TOOL_NAMES
     assert "get_tweets" not in miranda.MIRANDA_OWN_TOOL_NAMES
     assert "wiki_do" not in miranda.MIRANDA_OWN_TOOL_NAMES
-    assert "search_do_catalogs" not in miranda.MIRANDA_OWN_TOOL_NAMES
+    assert "search_knowledge_on_demand" not in miranda.MIRANDA_OWN_TOOL_NAMES
 
 
 def test_run_miranda_returns_yukari_answer_without_second_llm_call(monkeypatch):
@@ -414,20 +415,31 @@ def write_rag_page(directory):
     (directory / "catalog.sport.md").write_text("# smash\nsmash@Tennis の実例", encoding="utf-8")
 
 
-def test_search_do_catalogs_is_one_of_yukaris_tools():
-    assert rag.SEARCH_DO_CATALOGS_TOOL_SPEC in yukari.YUKARI_OWN_TOOL_LIST
-    assert "search_do_catalogs" in [tool["name"] for tool in miranda.list_miranda_tools("yukari")]
-    # `/tools yukari #search_do_catalogs ...` の符帳で、このツールだけを使わせられる
-    assert miranda.marked_tools("yukari", "#search_do_catalogs smash の実例") == ["search_do_catalogs"]
+def test_search_knowledge_on_demand_is_one_of_yukaris_tools():
+    assert rag.SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC in yukari.YUKARI_OWN_TOOL_LIST
+    assert "search_knowledge_on_demand" in [tool["name"] for tool in miranda.list_miranda_tools("yukari")]
+    # `/tools yukari #search_knowledge_on_demand ...` の符帳で、このツールだけを使わせられる
+    assert miranda.marked_tools("yukari", "#search_knowledge_on_demand smash の実例") == ["search_knowledge_on_demand"]
 
 
-def test_search_do_catalogs_returns_labeled_passages(empty_rag_dir):
+def test_search_knowledge_on_demand_returns_labeled_passages(empty_rag_dir):
     write_rag_page(empty_rag_dir)
 
-    assert rag.search_do_catalogs("smash") == "[catalog.sport / smash] smash@Tennis の実例"
-    assert rag.search_do_catalogs("kadenz") == rag.NOT_FOUND
+    assert rag.search_knowledge_on_demand("smash") == "[catalog.sport / smash] smash@Tennis の実例"
+    assert rag.search_knowledge_on_demand("kadenz") == rag.NOT_FOUND
     with pytest.raises(ValueError):
-        rag.search_do_catalogs(" ")
+        rag.search_knowledge_on_demand(" ")
+
+
+def test_search_knowledge_on_demand_reads_every_markdown_file_including_subfolders(empty_rag_dir):
+    (empty_rag_dir / "catalogs").mkdir(parents=True)
+    (empty_rag_dir / "catalogs" / "catalog.sport.md").write_text("# smash\nsmash@Tennis の実例", encoding="utf-8")
+    (empty_rag_dir / "dictionary.md").write_text("# Reflexive\nポンコツは Reflexive と書き換える", encoding="utf-8")
+    # Markdown 以外 (Zone.Identifier など) は読まない
+    (empty_rag_dir / "notes.txt").write_text("# Reflexive\ntxt", encoding="utf-8")
+
+    assert rag.search_knowledge_on_demand("smash") == "[catalog.sport / smash] smash@Tennis の実例"
+    assert rag.search_knowledge_on_demand("Reflexive") == "[dictionary / Reflexive] ポンコツは Reflexive と書き換える"
 
 
 def test_weak_matches_are_not_returned(empty_rag_dir):
@@ -440,11 +452,11 @@ def test_weak_matches_are_not_returned(empty_rag_dir):
     assert [passage["heading"] for passage in rag.retrieve("smash volley")] == ["smash"]
 
 
-def test_yukari_calls_search_do_catalogs_and_answers(monkeypatch, empty_rag_dir):
+def test_yukari_calls_search_knowledge_on_demand_and_answers(monkeypatch, empty_rag_dir):
     write_rag_page(empty_rag_dir)
     calls = fake_llm(
         monkeypatch,
-        [tool_call("search_do_catalogs", {"keyword": "smash"}), {"content": "smash@Tennis があります。"}],
+        [tool_call("search_knowledge_on_demand", {"keyword": "smash"}), {"content": "smash@Tennis があります。"}],
     )
 
     # 目印の語 (実例 など) がない依頼なので、コードは先に検索しない
@@ -453,7 +465,7 @@ def test_yukari_calls_search_do_catalogs_and_answers(monkeypatch, empty_rag_dir)
     assert result["answer"] == "smash@Tennis があります。"
     assert result["tool_results"] == [
         {
-            "tool": "search_do_catalogs",
+            "tool": "search_knowledge_on_demand",
             "arguments": {"keyword": "smash"},
             "result": "[catalog.sport / smash] smash@Tennis の実例",
         }
@@ -483,7 +495,7 @@ def test_catalog_request_is_searched_before_the_first_llm_call(monkeypatch, empt
 
     assert result["tool_results"] == [
         {
-            "tool": "search_do_catalogs",
+            "tool": "search_knowledge_on_demand",
             "arguments": {"keyword": "smash の実例を見繕って"},
             "result": "[catalog.sport / smash] smash@Tennis の実例",
             "prefetched": True,
@@ -491,7 +503,7 @@ def test_catalog_request_is_searched_before_the_first_llm_call(monkeypatch, empt
     ]
     # LLM には、ツールを呼んだのと同じ形 (assistant の tool_calls と tool の結果) で渡る
     first_messages, first_tools = calls[0]
-    assert first_messages[2]["tool_calls"][0]["function"]["name"] == "search_do_catalogs"
+    assert first_messages[2]["tool_calls"][0]["function"]["name"] == "search_knowledge_on_demand"
     assert first_messages[3]["role"] == "tool"
     # 文字列の結果も JSON にして渡す (ほかのツール結果と同じ)
     assert first_messages[3]["content"].startswith('"[catalog.sport / smash] smash@Tennis の実例"')
@@ -511,8 +523,8 @@ def test_no_prefetch_when_nothing_is_found_or_tool_not_allowed(monkeypatch, empt
     assert [len(messages) for messages, _ in calls] == [2, 2]
 
 
-def test_search_do_catalogs_without_keyword_is_an_error_result(monkeypatch):
-    fake_llm(monkeypatch, [tool_call("search_do_catalogs", {}), {"content": "直します"}])
+def test_search_knowledge_on_demand_without_keyword_is_an_error_result(monkeypatch):
+    fake_llm(monkeypatch, [tool_call("search_knowledge_on_demand", {}), {"content": "直します"}])
 
     result = yukari.yukari("実例は?")
 
@@ -534,12 +546,12 @@ def test_rare_terms_weigh_more_than_common_ones(empty_rag_dir):
     assert rag.retrieve("smash の実例", limit=1)[0]["heading"] == "smash"
 
 
-def test_wiki_do_mark_also_allows_search_do_catalogs(monkeypatch):
+def test_wiki_do_mark_also_allows_search_knowledge_on_demand(monkeypatch):
     calls = fake_llm(monkeypatch, [{"content": "答えです"}])
 
     yukari.yukari("#wiki_do catalog から Hand を", tools=["wiki_do"])
 
-    assert [tool["function"]["name"] for tool in calls[0][1]] == ["wiki_do", "search_do_catalogs"]
+    assert [tool["function"]["name"] for tool in calls[0][1]] == ["wiki_do", "search_knowledge_on_demand"]
 
 
 def test_get_tweets_mark_does_not_add_other_tools(monkeypatch):

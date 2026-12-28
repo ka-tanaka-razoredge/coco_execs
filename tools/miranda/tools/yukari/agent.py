@@ -1,7 +1,7 @@
 """Yukari: Miranda の agent。get_tweets (razoredge.[tweets, tweet_relations]) と wiki_do (DokuWiki Do) の担当。
 
 流れ: configurations/YUKARI.md と configurations/knowledge/ を読む → LLM が get_tweets / wiki_do /
-search_do_catalogs (実例集の写しの検索。tools/rag.py) を
+search_knowledge_on_demand (configurations/knowledge_on_demand/ の検索。実例集の写しなど。tools/rag.py) を
 呼ぶ (最大 MAX_STEPS 回。wiki_do の search → get_page のように続けて呼べる) → LLM が結果から答える。
 ツールが失敗したら、エラーを結果として LLM に見せて直させる。
 """
@@ -16,7 +16,7 @@ import requests
 
 from llm_masking import Masker
 
-from .tools.rag import NOT_FOUND, SEARCH_DO_CATALOGS_TOOL_SPEC, search_do_catalogs
+from .tools.rag import NOT_FOUND, SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC, search_knowledge_on_demand
 from .tools.get_tweets import TWEETS_TOOL_SPEC, get_tweets
 from .tools.wiki_do import DEFAULT_WIKI_DO_URL, TOOL_SPEC as WIKI_DO_TOOL_SPEC, WikiDo, create_wiki_do
 
@@ -43,13 +43,13 @@ TOTAL_RESULT_CHAR_LIMIT = 12000
 ANSWER_LANGUAGE_REMINDER = "\n\n[答えは必ず日本語で書く]"
 
 # Yukari の LLM 呼び出し (yukari()) に渡すツール
-YUKARI_OWN_TOOL_LIST = [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC, SEARCH_DO_CATALOGS_TOOL_SPEC]
+YUKARI_OWN_TOOL_LIST = [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC, SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC]
 YUKARI_OWN_TOOL_NAMES = {tool["function"]["name"] for tool in YUKARI_OWN_TOOL_LIST}
-# tools で絞るとき、指定されたツールと一緒に渡すツール。search_do_catalogs は Wiki (wiki_do) の写しを探すので、
+# tools で絞るとき、指定されたツールと一緒に渡すツール。search_knowledge_on_demand は Wiki (wiki_do) の写しを探すので、
 # `/tools yukari #wiki_do ...` でも使えるようにする
-TOOLS_USED_WITH = {"wiki_do": ("search_do_catalogs",)}
-# 依頼文にこれらの語があれば、LLM を呼ぶ前に search_do_catalogs を実行し、結果をツールの結果として会話に入れる。
-# ツール説明や YUKARI.md に「実例は search_do_catalogs で」と書いても、llama31 は Sport や Form の依頼で
+TOOLS_USED_WITH = {"wiki_do": ("search_knowledge_on_demand",)}
+# 依頼文にこれらの語があれば、LLM を呼ぶ前に search_knowledge_on_demand を実行し、結果をツールの結果として会話に入れる。
+# ツール説明や YUKARI.md に「実例は search_knowledge_on_demand で」と書いても、llama31 は Sport や Form の依頼で
 # wiki_do を選んだ (実機で確認)。system prompt に足す形も効かなかったので、ツールの結果の形で渡す
 CATALOG_REQUEST_PATTERN = re.compile(r"catalog|実例|例|見繕|選", re.IGNORECASE)
 # 依頼文から検索語を作るとき外すもの: 符帳 (#wiki_do など) と、用語集が添えた言い換え (「（見繕う: …）」)
@@ -169,8 +169,8 @@ def run_tool(name: str, args: dict):
             )
         if name == "wiki_do":
             return handle_wiki_do(args)
-        if name == "search_do_catalogs":
-            return search_do_catalogs(args.get("keyword"))
+        if name == "search_knowledge_on_demand":
+            return search_knowledge_on_demand(args.get("keyword"))
         raise ValueError(f"unknown tool: {name} (use one of: {', '.join(sorted(YUKARI_OWN_TOOL_NAMES))})")
     except Exception as error:  # noqa: BLE001 - エラーは LLM に返して判断させる
         logger.info("Yukari tool %s failed: %s", name, error)
@@ -312,7 +312,7 @@ def ensure_japanese(answer: str) -> str:
 
 
 def catalog_search_keyword(request: str) -> str | None:
-    """依頼文が実例集の依頼 (CATALOG_REQUEST_PATTERN) なら、search_do_catalogs に渡す検索語を返す。違えば None。
+    """依頼文が実例集の依頼 (CATALOG_REQUEST_PATTERN) なら、search_knowledge_on_demand に渡す検索語を返す。違えば None。
 
     検索語は依頼文そのものから、符帳と用語集の言い換えを除いたもの (語の重み付けは rag.retrieve が行う)。
     """
@@ -323,18 +323,18 @@ def catalog_search_keyword(request: str) -> str | None:
 
 
 def prefetch_catalogs(request: str, own_tool_names: set[str]) -> dict | None:
-    """実例集の依頼なら search_do_catalogs を先に実行し、tool_results の 1 件を返す。見つからなければ None。"""
-    if "search_do_catalogs" not in own_tool_names:
+    """実例集の依頼なら search_knowledge_on_demand を先に実行し、tool_results の 1 件を返す。見つからなければ None。"""
+    if "search_knowledge_on_demand" not in own_tool_names:
         return None
     keyword = catalog_search_keyword(request)
     if keyword is None:
         return None
-    result = run_tool("search_do_catalogs", {"keyword": keyword})
+    result = run_tool("search_knowledge_on_demand", {"keyword": keyword})
     if not isinstance(result, str) or result == NOT_FOUND:
         # 見つからない・失敗したときは入れない (LLM には wiki_do などで探させる)
         return None
     # prefetched: LLM ではなくコードが呼んだ印
-    return {"tool": "search_do_catalogs", "arguments": {"keyword": keyword}, "result": result, "prefetched": True}
+    return {"tool": "search_knowledge_on_demand", "arguments": {"keyword": keyword}, "result": result, "prefetched": True}
 
 
 _BRACE_TABLE = str.maketrans({"{": "｛", "}": "｝"})
@@ -371,7 +371,7 @@ def yukari(request: str, tools: list[str] | None = None) -> dict:
     """tweets や DokuWiki Do についての依頼に答える。答えと、呼んだツールの結果 (そのまま) を返す。
 
     tools を渡すと (/tools の符帳 `#wiki_do` などで指定されたとき)、LLM に渡すツールをそれだけに絞る。
-    ただし wiki_do には、その写しを探す search_do_catalogs も付ける (TOOLS_USED_WITH)。
+    ただし wiki_do には、その写しを探す search_knowledge_on_demand も付ける (TOOLS_USED_WITH)。
     """
     if not isinstance(request, str) or not request.strip():
         raise ValueError("request is required")
@@ -392,7 +392,7 @@ def yukari(request: str, tools: list[str] | None = None) -> dict:
     tool_results = []
     prefetched = prefetch_catalogs(request.strip(), own_tool_names)
     if prefetched is not None:
-        # LLM が search_do_catalogs を呼んだのと同じ形で会話に入れる (LLM が呼べる回数は減らさない)
+        # LLM が search_knowledge_on_demand を呼んだのと同じ形で会話に入れる (LLM が呼べる回数は減らさない)
         tool_results.append(prefetched)
         messages += [
             {
@@ -403,7 +403,7 @@ def yukari(request: str, tools: list[str] | None = None) -> dict:
                         "id": "call_prefetch",
                         "type": "function",
                         "function": {
-                            "name": "search_do_catalogs",
+                            "name": "search_knowledge_on_demand",
                             "arguments": json.dumps(prefetched["arguments"], ensure_ascii=False),
                         },
                     }

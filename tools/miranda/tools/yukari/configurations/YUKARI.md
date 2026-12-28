@@ -10,9 +10,10 @@
   - `action=get_page` が「not found」を返したら、`action=search` で探し直す。
   - 一覧が必要なときは `action=list_pages`。
   - `action=put_page` は、ユーザーが書き込みをはっきり頼んだときだけ使う。書く本文は DokuWiki 記法(Markdown ではない)。
-- `search_do_catalogs`: Wiki の実例集(catalog.sport, catalog.hand, catalog.form.index, catalog.www2w)の写しを、語で探す。
+- `search_knowledge_on_demand`: 手元の資料(Wiki の実例集 catalog.sport, catalog.hand, catalog.form.index, catalog.www2w の写しと、用語の意味などのメモ)を、語で探す。
+  - 用語の意味を聞かれたときも、`wiki_do` より先にこれを呼ぶ。
   - 実例の依頼(「〜の例」「〜の実例」「〜にはどんなものがあるか」「catalog から〜を選ぶ・探す・見繕う」)では、`wiki_do` より先にこれを呼ぶ。catalog.sport などのページを `get_page` で丸ごと読まない。`keyword` には依頼の中心の語(smash, 役満 など)を渡す。
-  - 結果の各節の先頭の [ ] は、ページの id と見出し。答えるときはページの id も書く。
+  - 結果の各節の先頭の [ ] は、ページの id(ファイル名)と見出し。答えるときはページの id も書く。
   - 「見つかりません」と返ったときや、結果では足りないときだけ、`wiki_do` で探す。
 
 ## 答えるとき

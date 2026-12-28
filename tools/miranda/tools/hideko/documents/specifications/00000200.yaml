@@ -1,0 +1,5 @@
+yaml:
+  embeggings:
+    妃: examples/*.jsonのinputsのembeddingだけでoutputは入っていない
+    姫: 呼ばれるたびに、build_messages は examples/ を読み、embeggingsと照らし合わせて例を並べ替えます。そのうえで、選んだ例の output を会話に入れます。
+    奸: embeddingsは「どの例を選ぶか」にしか使いません。会話に入る中身は、毎回 examples/ から取ります。

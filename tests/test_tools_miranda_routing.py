@@ -91,10 +91,10 @@ def test_yukari_is_given_only_the_marked_tool(monkeypatch):
 
     result = yukari.yukari("#wiki_do Brief about Hand", tools=["wiki_do"])
 
-    # #wiki_do では、Wiki の写しを探す search_do_catalogs も渡す。get_tweets は渡さない
-    assert seen_tools[0] == ["wiki_do", "search_do_catalogs"]
+    # #wiki_do では、Wiki の写しを探す search_knowledge_on_demand も渡す。get_tweets は渡さない
+    assert seen_tools[0] == ["wiki_do", "search_knowledge_on_demand"]
     assert result["tool_results"][0]["result"] == {
-        "error": "only these tools may be used: search_do_catalogs, wiki_do"
+        "error": "only these tools may be used: search_knowledge_on_demand, wiki_do"
     }
 
 

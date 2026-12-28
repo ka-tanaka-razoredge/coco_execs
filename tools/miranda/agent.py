@@ -14,7 +14,7 @@ from tools.miranda.tools.andy.tools.query_razor_edge import (
 from tools.miranda.tools.yukari import TOOL_SPEC as YUKARI_TOOL_SPEC, yukari
 from tools.miranda.tools.yukari.agent import handle_wiki_do
 from tools.miranda.tools.yukari.tools.get_tweets import TWEETS_TOOL_SPEC, get_tweets
-from tools.miranda.tools.yukari.tools.rag import SEARCH_DO_CATALOGS_TOOL_SPEC, search_do_catalogs
+from tools.miranda.tools.yukari.tools.rag import SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC, search_knowledge_on_demand
 from tools.miranda.tools.yukari.tools.wiki_do import TOOL_SPEC as WIKI_DO_TOOL_SPEC
 
 
@@ -219,7 +219,7 @@ _TOOLS_BY_AGENT = {
     "miranda": list(MIRANDA_AGENT_TOOL_LIST),
     "hideko": [GENERATE_DISCS_TOOL_SPEC],
     "andy": [QUERY_RAZOR_EDGE_TOOL_SPEC],
-    "yukari": [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC, SEARCH_DO_CATALOGS_TOOL_SPEC],
+    "yukari": [TWEETS_TOOL_SPEC, WIKI_DO_TOOL_SPEC, SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC],
 }
 
 
@@ -276,7 +276,7 @@ MIRANDA_TOOL_HANDLERS = {
     "list_miranda_tools": lambda args: list_miranda_tools(args.get("agent")),
     "query_razor_edge": lambda args: query_razor_edge(args["query"]),
     "wiki_do": lambda args: handle_wiki_do(args),
-    "search_do_catalogs": lambda args: search_do_catalogs(args.get("keyword")),
+    "search_knowledge_on_demand": lambda args: search_knowledge_on_demand(args.get("keyword")),
     "get_tweets": lambda args: get_tweets(
         page=args.get("page", 1),
         limit=args.get("limit", 100),

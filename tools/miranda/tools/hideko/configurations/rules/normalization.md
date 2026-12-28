@@ -24,7 +24,7 @@
 - `MetalTape`: `height` を必ず書く。
 - `PastOrFuture`: `isPast` を必ず書く。
 - `Hand`: 中身は `contentsForFrontOuter` に書く。
-- `DiscForReadyMade`: `subType` と、それを camelCase にしたキー(例 `subType: "Matrix"` なら `matrix`)、`views` を書く。`subType` は `disc-types.md` の一覧にある値だけを使う(未知の値は黙って何も描かれない)。
+- `DiscForReadyMade`: `subType` と、それを camelCase にしたキー(例 `subType: "Matrix"` なら `matrix`)、`views` を書く。`subType` は `disc-types.md` の一覧にある値だけを使う(未知の値は黙って何も描かれない)。`type` に subType の名前(`"Cluster"` など)を書かない。
 
 ## 書かないもの
 - コメント用の疑似 disc(`{"type": "----------comment"}` など)。

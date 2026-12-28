@@ -18,10 +18,10 @@ TOOL_SPEC = {
             "asks to write, and write DokuWiki markup. Supported actions: get_page, list_pages, "
             "search, put_page. "
             # llama31 は `#wiki_do` を付けた依頼で、写しのある実例集も wiki_do で読もうとする。YUKARI.md に
-            # 書くより、ここに書くほうが効いた (Hand の依頼で search_do_catalogs を選んだのが 1/3 回 → 3/3 回。実機で確認)
-            "The catalog pages (" + ", ".join(RAG_PAGES) + ") are copied to search_do_catalogs: "
+            # 書くより、ここに書くほうが効いた (Hand の依頼で search_knowledge_on_demand を選んだのが 1/3 回 → 3/3 回。実機で確認)
+            "The catalog pages (" + ", ".join(RAG_PAGES) + ") are copied to search_knowledge_on_demand: "
             "for examples (実例) or requests to choose or pick from a catalog (選ぶ, 見繕う), "
-            "use search_do_catalogs instead of wiki_do."
+            "use search_knowledge_on_demand instead of wiki_do."
         ),
         "parameters": {
             "type": "object",

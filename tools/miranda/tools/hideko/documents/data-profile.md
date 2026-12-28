@@ -57,7 +57,7 @@
 
 ## LLM に渡している内容
 この集計から、生成に必要な部分だけを `configurations/` に移した。
-- 生成で目指す形(Foundation を器にする現行の書き方): `configurations/knowledge/README.md`
+- 生成で目指す形(Foundation を器にする現行の書き方): `configurations/HIDEKO.md`(人向けの説明は `documents/README.md` の「SailingShip と domestic JSON」)
 - 書き方の揺れを持ち込まないためのルール: `configurations/rules/normalization.md`
 - 変換例: `configurations/examples/*.json`(自然言語 → 既定の形。1件1ファイル)
 

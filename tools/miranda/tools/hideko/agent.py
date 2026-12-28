@@ -3,7 +3,8 @@
 LocalAI / LLM とのやり取り (会話の組み立て、呼び出し、不正な出力のときの再生成) はこのファイルに集める。
 LLM に触れない処理 (設定の読み込み、JSON の取り出し、HTML の除去、disc の正規化) は helpers/ にある。
 
-流れ: 会話を組み立てる (system prompt + 変換例 + 入力。変換例は pinned のものと、入力に embedding が近いもの) → LocalAI で生成 → JSON を取り出す
+流れ: 会話を組み立てる (system prompt + 変換例 + 入力。変換例は pinned のものと、入力に embedding が近いもの。
+knowledge/on_demand/ の知識は、入力に keywords があるときと、それを書いた変換例を渡すときだけ system prompt に足す) → LocalAI で生成 → JSON を取り出す
 (失敗したら1回だけ再生成) → 後処理 (Foundation 1つに包む、Sail/Disc のペアの位置をそろえる、
 identifier の振り直し、数値の正規化、危険な HTML の除去)。
 何を作るか (create・空の入力なら default SailingShip など) は、プロンプトと変換例で LLM に任せる。
@@ -18,7 +19,7 @@ import re
 
 import requests
 
-from .helpers.configuration_loader import build_system_prompt, load_examples
+from .helpers.configuration_loader import build_system_prompt, load_examples, load_on_demand_knowledge, mentions
 from .helpers.disc_normalizer import normalize_discs, normalize_without_sb
 from .helpers.example_index import rank_examples
 from .helpers.json_extractor import parse_discs
@@ -32,6 +33,9 @@ DEFAULT_MODEL = "llama31"
 DEFAULT_MAX_TOKENS = 2000
 REQUEST_TIMEOUT_SECONDS = 120
 DEFAULT_PROMPT_CHAR_LIMIT = 16000
+# 変換例にひも付けた知識 (knowledge/on_demand/) を付けるのは、入力に embedding が近い上位この件数の例だけ
+# (pinned の例は数えない)。枠に収まる例をすべて対象にすると、変換例が全部入るときに知識も毎回入ってしまう
+KNOWLEDGE_EXAMPLE_RANK = 3
 # 入力が空のとき LLM に送る言葉。空のまま送ると LLM (llama31) は default SailingShip を返せなかった(実機で確認)
 EMPTY_INPUT_TEXT = "指定なし"
 # 仕様: without_sb なら配列にせず disc 1つで返す(大文字小文字は問わない)
@@ -72,36 +76,71 @@ def build_messages(text: str, char_limit: int | None = None) -> list[dict]:
        会話の中では、いちばん近い例を最後(ユーザーの入力の直前)に置く。
        inputs に言い方が複数ある例は、入力にいちばん近い言い方を1つだけ会話に入れる(文字数もその言い方で数える)。
        類似度で並べられないとき(インデックスがない、embedding サーバに届かないなど)はファイル名の順。
+
+    knowledge/on_demand/ の知識は、次のときだけ system prompt の後ろに足す(ファイル名の順)。
+    - 入力にその知識の keywords のどれかがある: 変換例より先に枠を取る
+    - その知識を "knowledge" に書いた変換例を渡し、その例が入力に近い上位 KNOWLEDGE_EXAMPLE_RANK 件に入る
+      (pinned の例は順位を問わない): その例の文字数に、まだ足していない知識の分も含めて数える。
+      類似度で並べられないときは、変換例からは知識を付けない
     """
     if char_limit is None:
         char_limit = int(os.environ.get("HIDEKO_PROMPT_CHAR_LIMIT") or DEFAULT_PROMPT_CHAR_LIMIT)
 
     system_prompt = build_system_prompt()
-    used = len(system_prompt) + len(text)
+    on_demand = {item["id"]: item for item in load_on_demand_knowledge()}
+    included = {name for name, item in on_demand.items() if mentions(text, item["keywords"])}
+
+    def knowledge_cost(names) -> int:
+        # system prompt に "\n\n" でつなぐので、その分も数える
+        return sum(len(on_demand[name]["section"]) + 2 for name in names)
+
+    used = len(system_prompt) + len(text) + knowledge_cost(included)
     if used > char_limit:
         logger.warning("Hideko prompt is %d chars (limit %d); examples are skipped.", used, char_limit)
 
     examples = load_examples()
+    for example in examples:
+        unknown = set(example.get("knowledge") or []) - on_demand.keys()
+        if unknown:
+            logger.warning("Hideko example %s names unknown knowledge: %s", example["id"], ", ".join(sorted(unknown)))
     ranked = rank_examples(text, [example for example in examples if not example["pinned"]])
     others = ranked if ranked is not None else [example for example in examples if not example["pinned"]]
 
+    near = {example["id"] for example in (ranked or [])[:KNOWLEDGE_EXAMPLE_RANK]}
+
+    def new_knowledge(example: dict) -> set[str]:
+        if not (example["pinned"] or example["id"] in near):
+            return set()
+        return (set(example.get("knowledge") or []) & on_demand.keys()) - included
+
     def cost(example: dict) -> int:
-        return len(example["input"]) + len(json.dumps(example["output"], ensure_ascii=False))
+        return (len(example["input"]) + len(json.dumps(example["output"], ensure_ascii=False))
+                + knowledge_cost(new_knowledge(example)))
+
+    def take(example: dict) -> None:
+        nonlocal used
+        used += cost(example)
+        included.update(new_knowledge(example))
 
     pinned = []
     for example in examples:
         if example["pinned"] and used + cost(example) <= char_limit:
-            used += cost(example)
+            take(example)
             pinned.append(example)
     chosen = []
     for example in others:
         if used + cost(example) > char_limit:
             break
-        used += cost(example)
+        take(example)
         chosen.append(example)
     if ranked is not None:
         chosen.reverse()
     logger.info("Hideko examples: %s", [example["id"] for example in pinned + chosen])
+
+    sections = [item["section"] for name, item in on_demand.items() if name in included]
+    if sections:
+        logger.info("Hideko on-demand knowledge: %s", [name for name in on_demand if name in included])
+        system_prompt = "\n\n".join([system_prompt, *sections])
 
     messages = [{"role": "system", "content": system_prompt}]
     for example in pinned + chosen:

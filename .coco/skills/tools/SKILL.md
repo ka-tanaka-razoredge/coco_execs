@@ -34,14 +34,14 @@ handler: tools
 
 指定したツールがすべて Miranda 直属の agent (`hideko`, `andy`, `yukari`) のときは、Coco のプロンプトで LLM を呼ばず、コードで担当を振り分ける (Anthropic "Building effective agents" の Routing。Workflow)。`/tools miranda, yukari ...` のように `miranda` を併記しても、`miranda` を外して同じ Routing にする (`miranda` だけのときは従来どおり Miranda に依頼文を渡す)。
 
-- 符帳: 依頼文の中でツール名の前に `#` を付ける (`#generate_discs`, `#query_razor_edge`, `#get_tweets`, `#wiki_do`, `#search_do_catalogs`)
+- 符帳: 依頼文の中でツール名の前に `#` を付ける (`#generate_discs`, `#query_razor_edge`, `#get_tweets`, `#wiki_do`, `#search_knowledge_on_demand`)
   - 例: `/tools yukari #get_tweets 大谷のツイートを探して`
   - 例: `/tools andy, yukari #query_razor_edge sailing_ships の件数と、#wiki_do Do の手順ページ`
 - 符帳のツールを持つ agent が担当。照合するのは指定した agent のツールだけ
-- 符帳はツールの指定でもある。agent の LLM 呼び出しには符帳で指定したツールだけを渡す (`#wiki_do` なら Yukari は `get_tweets` を使えない。ただし `#wiki_do` では、Wiki の実例集の写しを探す `search_do_catalogs` も使える。いまツールを絞れるのは Yukari だけで、Andy・Hideko はツールが1つなので同じ)
+- 符帳はツールの指定でもある。agent の LLM 呼び出しには符帳で指定したツールだけを渡す (`#wiki_do` なら Yukari は `get_tweets` を使えない。ただし `#wiki_do` では、knowledge_on_demand (Wiki の実例集の写しなど) を探す `search_knowledge_on_demand` も使える。いまツールを絞れるのは Yukari だけで、Andy・Hideko はツールが1つなので同じ)
 - 複数の agent が当たったら、`/tools` に書いた順に呼ぶ。各 agent には依頼文をそのまま (`#` も付けたまま) 渡し、答えを「Andy: …」のように並べて返す
 - どの符帳もないとき (`#` のないツール名や「ツイート」のような自然な言い方だけのときも) は、指定した agent だけをツールとして渡した Miranda の LLM 呼び出しに任せる
-- 各 agent のツールは `list_miranda_tools(agent)` の一覧と同じ (Hideko: `generate_discs`、Andy: `query_razor_edge`、Yukari: `get_tweets`, `wiki_do`, `search_do_catalogs`)
+- 各 agent のツールは `list_miranda_tools(agent)` の一覧と同じ (Hideko: `generate_discs`、Andy: `query_razor_edge`、Yukari: `get_tweets`, `wiki_do`, `search_knowledge_on_demand`)
 
 ## Sitri (`/tools sitri <依頼文>`)
 

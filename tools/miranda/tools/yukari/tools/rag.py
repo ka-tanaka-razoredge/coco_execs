@@ -1,10 +1,12 @@
-"""Yukari のツール search_do_catalogs: Do の Wiki の実例集 (catalog.*) の写しを、見出しごとのパッセージで探す。
+"""Yukari のツール search_knowledge_on_demand: configurations/knowledge_on_demand/ の Markdown を、見出しごとのパッセージで探す。
 
 ツールにしたのは Shiki の search_shiki_knowledge と同じ理由。検索結果を system prompt に足しても、
 ツールを渡すと llama31 はそれを使わずに wiki_do を呼び、同じページを何度も読んだ (実機で確認)。
 
-ページは configurations/rag/catalogs/<page id>.md に置く (git の対象外。.gitignore の rag)。
-configurations/knowledge/ と違い、全文はプロンプトに入らない。
+探すのは knowledge_on_demand/ の下の *.md 全部 (サブフォルダも。git の対象外。.gitignore の knowledge_on_demand)。
+ファイルを置くだけで探す対象になる。configurations/knowledge/ と違い、全文はプロンプトに入らない。
+
+Do の Wiki の実例集 (catalog.*) の写しは knowledge_on_demand/catalogs/<page id>.md に置く。
 Wiki はほとんど更新されないので、写しを持つ。取り込み直すときは次を実行する:
 
     .venv/bin/python -m tools.miranda.tools.yukari.import_rag [page id ...]
@@ -21,24 +23,28 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-RAG_DIR = Path(__file__).resolve().parents[1] / "configurations" / "rag" / "catalogs"
+# search_knowledge_on_demand が探すフォルダ (サブフォルダも)
+KNOWLEDGE_ON_DEMAND_DIR = Path(__file__).resolve().parents[1] / "configurations" / "knowledge_on_demand"
+# import_rag が実例集の写しを置くフォルダ
+RAG_DIR = KNOWLEDGE_ON_DEMAND_DIR / "catalogs"
 # 取り込むページ。どれも見出しごとに実例が 1 件ずつ並んでいる
 RAG_PAGES = ("catalog.sport", "catalog.hand", "catalog.form.index", "catalog.www2w")
 # 1 パッセージの文字数の目安 (Coco の LEARN_CHUNK_CHARS と同じ)
 PASSAGE_CHARS = 550
 # ツールが返すパッセージの数の上限
 RESULT_LIMIT = 4
-NOT_FOUND = "実例集の写しには見つかりません。wiki_do の action=search で探してください。"
+NOT_FOUND = "knowledge_on_demand には見つかりません。wiki_do の action=search で探してください。"
 
-SEARCH_DO_CATALOGS_TOOL_SPEC = {
+SEARCH_KNOWLEDGE_ON_DEMAND_TOOL_SPEC = {
     "type": "function",
     "function": {
-        "name": "search_do_catalogs",
+        "name": "search_knowledge_on_demand",
         "description": (
-            "Search Yukari's copy of the Do wiki catalog pages (examples of Sport, Hand, Form and "
-            "What We Want To Witness: " + ", ".join(RAG_PAGES) + ") by keyword. Returns matching "
-            "sections, each headed by [page id / heading]. Use this first for requests about examples "
-            "(実例) in the Do wiki, before wiki_do."
+            "Search Yukari's local notes (knowledge_on_demand) by keyword: copies of the Do wiki "
+            "catalog pages (examples of Sport, Hand, Form and What We Want To Witness: "
+            + ", ".join(RAG_PAGES) + ") and other notes such as the meanings of terms. Returns "
+            "matching sections, each headed by [file name / heading]. Use this first for requests "
+            "about examples (実例) or terms in the Do wiki, before wiki_do."
         ),
         "parameters": {
             "type": "object",
@@ -139,11 +145,15 @@ def split_passages(page: str, text: str) -> list[dict]:
 
 
 def load_passages(directory: Path | None = None) -> list[dict]:
-    directory = directory or RAG_DIR
+    """directory (省くと KNOWLEDGE_ON_DEMAND_DIR) の下の *.md を、サブフォルダも含めてパッセージにする。
+
+    パッセージの [page id] はファイル名から .md を除いたもの (catalogs/catalog.sport.md なら catalog.sport)。
+    """
+    directory = directory or KNOWLEDGE_ON_DEMAND_DIR
     if not directory.is_dir():
         return []
     passages = []
-    for path in sorted(directory.glob("*.md")):
+    for path in sorted(directory.rglob("*.md")):
         try:
             mtime = path.stat().st_mtime
             cached = _cache.get(path)
@@ -151,7 +161,7 @@ def load_passages(directory: Path | None = None) -> list[dict]:
                 cached = (mtime, split_passages(path.stem, path.read_text(encoding="utf-8")))
                 _cache[path] = cached
         except OSError as error:
-            logger.warning("Skipping unreadable Yukari RAG file %s: %s", path, error)
+            logger.warning("Skipping unreadable Yukari knowledge_on_demand file %s: %s", path, error)
             continue
         passages.extend(cached[1])
     return passages
@@ -215,8 +225,8 @@ def retrieve(query: str, limit: int = RESULT_LIMIT, directory: Path | None = Non
     return [passage for score, _, passage in ranked[:limit] if -score * 2 >= top]
 
 
-def search_do_catalogs(keyword: str, directory: Path | None = None) -> str:
-    """ツール search_do_catalogs の本体。見つかったパッセージをつなげて返す。なければ NOT_FOUND。"""
+def search_knowledge_on_demand(keyword: str, directory: Path | None = None) -> str:
+    """ツール search_knowledge_on_demand の本体。見つかったパッセージをつなげて返す。なければ NOT_FOUND。"""
     if not isinstance(keyword, str) or not keyword.strip():
         raise ValueError("keyword is required")
     passages = retrieve(keyword, directory=directory)

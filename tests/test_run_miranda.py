@@ -174,7 +174,7 @@ def test_list_miranda_tools_lists_yukari_tools_when_asked(monkeypatch):
 
     assert len(calls) == 1
     names = [tool["name"] for tool in result["tool_results"][0]]
-    assert names == ["get_tweets", "wiki_do", "search_do_catalogs"]
+    assert names == ["get_tweets", "wiki_do", "search_knowledge_on_demand"]
     assert result["answer"].startswith("Yukari のツール:\n- get_tweets: ")
 
 
